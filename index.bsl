@@ -20,6 +20,7 @@ SQLite 的调用是阻塞的；一个连接同一时刻只给一个线程用（`
 import c;
 import std.core.c as cstr;
 import std.core.mem;
+import std.db;
 
 // 出错时的 error：open_failed、prepare_failed、bind_failed、step_failed、exec_failed、
 // type_mismatch（这一列的类型和 Row 的字段对不上）、out_of_range（值放不进目标类型）、out_of_memory
@@ -155,15 +156,9 @@ pub const Stmt = struct {
         return try self.row(Row);
     }
 
-    /// 当前行解码成 Row
+    /// 当前行解码成 Row（std.db.decode：字段顺序就是列顺序）
     pub fn row(self: *Stmt, Row: type) !Row {
-        var out: Row = undefined;
-        var i: i32 = 0;
-        for f in #fields(Row) {
-            #field(out, f.name) = try self.column(f.type, i);
-            i += 1;
-        }
-        return out;
+        return db.decode(Row, self);
     }
 
     /// 当前行第 i 列（从 0 数）读成 T；类型对不上是 type_mismatch
