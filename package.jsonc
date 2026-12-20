@@ -1,0 +1,5 @@
+// basalt-sqlite：见 README.md
+{
+  "name": "sqlite",
+  "deps": {},
+}
