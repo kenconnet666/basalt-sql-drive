@@ -20,6 +20,7 @@ SQLite 的调用是阻塞的；一个连接同一时刻只给一个线程用（`
 import c;
 import std.core.c as cstr;
 import std.core.mem;
+import std.core.fmt;
 import std.db;
 
 // 出错时的 error：open_failed、prepare_failed、bind_failed、step_failed、exec_failed、
@@ -116,6 +117,11 @@ pub const Stmt = struct {
             rc = c.bind_int64(self.handle, i, v as i64);
         } else if (#type_kind(T) == .float) {
             rc = c.bind_double(self.handle, i, v as f64);
+        } else if (#has_method(T, "parse")) {
+            // Date / DateTime / Uuid：写成 ISO 文本（SQLite 没有这些类型，文本排序就是时间顺序）
+            var buf: [64]u8 = undefined;
+            const text = fmt.buf_print(&buf, $"{v}") catch return error.bind_failed;
+            rc = bind_copy(self.handle, i, text);
         } else {
             // 文本 / 字节：交给 SQLite 复制（自己在 SQLite 的分配器里拷一份，用 sqlite3_free 释放，效果同 SQLITE_TRANSIENT）
             rc = bind_copy(self.handle, i, v);
@@ -180,6 +186,12 @@ pub const Stmt = struct {
         } else if (#type_kind(T) == .float) {
             if (kind != c.FLOAT and kind != c.INTEGER) return error.type_mismatch;
             return c.column_double(self.handle, i) as T;
+        } else if (#has_method(T, "parse")) {
+            // Date / DateTime / Uuid 这类：文本（ISO 写法），按它的 parse 解
+            if (kind != c.TEXT) return error.type_mismatch;
+            const n: usize = c.column_bytes(self.handle, i) as usize;
+            const t = c.column_text(self.handle, i) ?? return error.bad_value;
+            return T.parse((t as [*]const u8)[0..n]) catch return error.bad_value;
         } else {
             // 文本 / 字节：指向 SQLite 的内部缓冲，到下一次 step / reset 前有效
             if (kind != c.TEXT and kind != c.BLOB) return error.type_mismatch;
