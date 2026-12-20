@@ -1,5 +1,22 @@
-// basalt-sqlite：见 README.md
+// basalt-sqlite：SQLite（官方 amalgamation）的驱动，见 README.md、docs/design.md
 {
   "name": "sqlite",
   "deps": {},
+  "c": {
+    "sources": ["vendor/sqlite3.c"],
+    "include": ["vendor"],
+    "defines": {
+      "SQLITE_THREADSAFE": "2",             // 多线程可用，但一个连接同一时刻只给一个线程用
+      "SQLITE_DQS": "0",                    // 双引号只当标识符，不当字符串
+      "SQLITE_DEFAULT_MEMSTATUS": "0",
+      "SQLITE_OMIT_LOAD_EXTENSION": "1",
+      "SQLITE_OMIT_DEPRECATED": "1",
+      "SQLITE_OMIT_SHARED_CACHE": "1",
+      "SQLITE_USE_ALLOCA": "1",
+      "SQLITE_ENABLE_COLUMN_METADATA": "1"
+    },
+    "modules": {
+      "c": { "headers": ["sqlite3.h"], "strip_prefix": ["sqlite3_", "SQLITE_"] }
+    }
+  }
 }
