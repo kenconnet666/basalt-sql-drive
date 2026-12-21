@@ -93,6 +93,7 @@ fn bind_values(st: *Stmt, args: []const db.Value) !void {
             .date => |x| try st.bind(at, x),
             .datetime => |x| try st.bind(at, x),
             .uuid => |x| try st.bind(at, x),
+            .many => return error.list_value, // 一串值只在 IN 里，ORM 渲染时展开了
         }
     }
 }

@@ -22,7 +22,28 @@ pub const Value = union(enum) {
     date: time.Date, // 日期、日期时间、UUID：驱动按自己的写法绑（SQLite 是 ISO 文本，PG / MySQL 走文本协议）
     datetime: time.DateTime,
     uuid: bytes.Uuid,
+    many: Many, // 一串值（ORM 的查询里 x in 切片）：渲染 SQL 时展开成几个占位符，驱动不收它
 };
+
+/// 一串值的视图：不拷，指着调用的人的切片（只在那条语句执行完以前有效），at 按元素的类型转成 Value
+pub const Many = struct {
+    ptr: *const anyopaque,
+    len: usize,
+    at: *const fn (*const anyopaque, usize) Value,
+
+    pub fn get(self: Many, i: usize) Value {
+        return self.at(self.ptr, i);
+    }
+};
+
+fn ManyOf(T: type) type {
+    return struct {
+        fn at(p: *const anyopaque, i: usize) Value {
+            const s = p as [*]const T;
+            return value_of(s[i]);
+        }
+    };
+}
 
 /// basalt 的值 → Value。`?T` 的 null 是 NULL；有 `DbType` 的用户类型先 `to_db()`
 pub fn value_of(v: $T) Value {
@@ -38,6 +59,10 @@ pub fn value_of(v: $T) Value {
     if (T == time.Date) return .{ .date = v };
     if (T == time.DateTime) return .{ .datetime = v };
     if (T == bytes.Uuid) return .{ .uuid = v };
+    if (k == .slice and T != []const u8 and T != []u8) { // 别的元素的切片：一串值（x in ids）
+        const E = #elem(T);
+        return .{ .many = .{ .ptr = v.ptr as *const anyopaque, .len = v.len, .at = ManyOf(E).at } };
+    }
     return .{ .text = v };
 }
 
@@ -57,6 +82,7 @@ pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]cons
             .date => |x| fmt.alloc_print(a, $"{x}"),
             .datetime => |x| fmt.alloc_print(a, $"{x}"),
             .uuid => |x| fmt.alloc_print(a, $"{x}"),
+            .many => #panic("sql: a list value only goes into IN (…); the ORM expands it"),
         };
     }
     return out;
