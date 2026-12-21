@@ -22,45 +22,51 @@ import std.core.bytes;
 /// 按位置把当前一行解码成 Row（Row 不是结构体时是一列的结果，读第 0 列）。带 `is_nested` 声明的字段（查询里嵌套投影的占位，basalt-query 的 Nested）不占列：留着默认值，由后面的子查询填
 pub fn decode(Row: type, src: $S) !Row {
     if (#type_kind(Row) != .struct_) return read_column(Row, src, 0); // 一列的结果（select p.name、聚合）：行类型就是那一列的类型
-    var out: Row = undefined;
     var i: i32 = 0;
-    for f in #fields(Row) {
-        if (#has_decl(f.type, "is_nested")) {
-            #field(out, f.name) = .{};
-            continue;
-        }
-        #field(out, f.name) = try read_column(f.type, src, i);
-        i += 1;
-    }
-    return out;
+    return fill(Row, src, &i, undefined, false);
 }
 
 /// 同 decode，文本（`[]const u8`、`[]u8` 和它们的可选）拷进 a：结果在游标往下走以后还有效
 pub fn decode_owned(a: mem.Allocator, Row: type, src: $S) !Row {
     if (#type_kind(Row) != .struct_) return read_owned(a, Row, src, 0);
-    var out: Row = undefined;
     var i: i32 = 0;
+    return fill(Row, src, &i, a, true);
+}
+
+// 按字段的次序从第 i 列起读：嵌套投影的占位（is_nested）不占列；套着的对象（没写类型的结构体，select 里的 .stats = .{ … }）按它的字段接着读；
+// 别的一个字段一列。owned 时文本拷进 a（编译期分开：不拷的那份不实例化 []u8 的读法）
+fn fill(Row: type, src: $S, i: *i32, a: mem.Allocator, comptime owned: bool) !Row {
+    var out: Row = undefined;
     for f in #fields(Row) {
         if (#has_decl(f.type, "is_nested")) {
             #field(out, f.name) = .{};
-            continue;
+        } else if (#is_anon(f.type)) {
+            #field(out, f.name) = try fill(f.type, src, i, a, owned);
+        } else {
+            #field(out, f.name) = if (owned) try read_owned(a, f.type, src, i.*) else try read_column(f.type, src, i.*);
+            i.* += 1;
         }
-        #field(out, f.name) = try read_owned(a, f.type, src, i);
-        i += 1;
     }
     return out;
 }
 
-/// 同 decode_keyed，文本拷进 a
-pub fn decode_keyed_owned(a: mem.Allocator, Row: type, Key: type, src: $S) !Keyed(Row, Key) {
+// 结果行占几列（同 fill 的走法）
+fn width(Row: type) i32 {
     var n: i32 = 0;
-    if (#type_kind(Row) != .struct_) {
-        n = 1;
-    } else {
-        for f in #fields(Row) {
-            if (!#has_decl(f.type, "is_nested")) n += 1;
+    for f in #fields(Row) {
+        if (#has_decl(f.type, "is_nested")) continue;
+        if (#is_anon(f.type)) {
+            n += width(f.type);
+        } else {
+            n += 1;
         }
     }
+    return n;
+}
+
+/// 同 decode_keyed，文本拷进 a
+pub fn decode_keyed_owned(a: mem.Allocator, Row: type, Key: type, src: $S) !Keyed(Row, Key) {
+    const n: i32 = if (#type_kind(Row) != .struct_) 1 else width(Row);
     const row = try decode_owned(a, Row, src);
     const key = try read_owned(a, Key, src, n);
     return .{ .row = row, .key = key };
@@ -104,14 +110,7 @@ pub fn Keyed(Row: type, Key: type) type {
 
 /// 同 decode，再把紧接着的一列（不算嵌套占位）读成 Key
 pub fn decode_keyed(Row: type, Key: type, src: $S) !Keyed(Row, Key) {
-    var n: i32 = 0;
-    if (#type_kind(Row) != .struct_) {
-        n = 1;
-    } else {
-        for f in #fields(Row) {
-            if (!#has_decl(f.type, "is_nested")) n += 1;
-        }
-    }
+    const n: i32 = if (#type_kind(Row) != .struct_) 1 else width(Row);
     const row = try decode(Row, src);
     const key = try read_column(Key, src, n);
     return .{ .row = row, .key = key };
