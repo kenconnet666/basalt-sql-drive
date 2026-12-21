@@ -9,6 +9,6 @@
 | 4 | 事务（`tx.bsl`：`begin(conn, opts)`、隔离级别 / 只读、`savepoint`、`commit` / `rollback`，`defer` 自动回滚） | ✅ |
 | 5 | 连接串（`url.bsl`：`mysql://`、%XX、`ssl-mode`、`statement_cache`，不认识的参数报错；`connect_url` 查主机、逐个地址试连） | ✅（2026-12-21） |
 | 6 | 真数据库的测试（basalt-query 的 CI 三个容器并行）、和内存查询的差分测试（basalt-query/mysql/diff_test.bsl） | ✅ |
-| 7 | 读超时和取消（KILL QUERY）（ping 做了：Conn.ping）、池用 sql.Pool（借出前 ping 空闲久的连接） | ⬜ |
+| 7 | 取消（KILL QUERY：`cancel_token()` / `CancelToken.cancel`，另开连接登录发，真库测过）✅；读超时（ping 做了：Conn.ping）、池用 sql.Pool（借出前 ping 空闲久的连接） | ⬜ |
 | 8 | 流式读行（不先收齐整个结果）、多结果集 | ⬜ |
 | 9 | 统一契约（sql.Conn：`execute` / `cursor` / `ping`，新行 id 是 LAST_INSERT_ID；contract_test.bsl） | ✅（2026-12-21） |

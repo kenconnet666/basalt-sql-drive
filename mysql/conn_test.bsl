@@ -4,6 +4,8 @@ import std.core.testing;
 import std.io;
 import std.tls;
 import sql as db;
+import std.core.time;
+import std.thread;
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -209,4 +211,35 @@ test "语句缓存：statement_cache = 0 不缓存" {
         try #expect((try one(&c, "select ? + 1", i)) == i + 1);
     }
     try #expect(c.cache.items.len == 0);
+}
+
+const Sleeper = struct {
+    conn: *Conn,
+    value: []const u8 = "",
+    finished: bool = false,
+};
+
+fn run_sleep(s: *Sleeper) void {
+    var r = s.conn.query("select sleep(10)") catch {
+        s.finished = true;
+        return;
+    };
+    defer r.deinit();
+    s.value = if (r.get(0, 0)) |v| (if (v.len > 0 and v[0] == '1') "1" else "0") else "";
+    s.finished = true;
+}
+
+test "取消：别的线程拿 cancel_token 发 KILL QUERY，SLEEP 提前返回 1" {
+    var c = open() ?? return;
+    defer c.close();
+    var s = Sleeper{ .conn = &c };
+    const started = time.Instant.now();
+    var t = try thread.spawn(testing.allocator(), .{}, run_sleep, .{&s});
+    thread.sleep(time.Duration.from_ms(300));
+    try c.cancel_token().cancel(testing.allocator(), io.blocking());
+    t.join();
+    try #expect(s.finished and s.value == "1"); // SLEEP 被打断时返回 1
+    try #expect(started.elapsed().ms() < 5000);
+    var r = try c.query("select 1"); // 连接还能用
+    r.deinit();
 }

@@ -109,6 +109,22 @@ pub const Cursor = struct {
 
 const bool_text = db.BoolText{ .yes = "1", .no = "0" };
 
+/// Conn.cancel_token 给的：另开一条连接发一次 KILL QUERY
+pub const CancelToken = struct {
+    addr: io.Address,
+    connection_id: u32,
+    login: Options,
+
+    pub fn cancel(self: CancelToken, a: mem.Allocator, stream_io: io.Io) !void {
+        var k = try Conn.connect(a, stream_io, self.addr, self.login);
+        defer k.close();
+        const text = fmt.alloc_print(a, $"KILL QUERY {self.connection_id}");
+        defer mem.free(a, text);
+        var r = try k.query(text);
+        r.deinit();
+    }
+};
+
 pub const Conn = struct {
     // 统一契约（sql.Conn）：结果游标的类型；新行的主键看 Exec.last_insert_id（LAST_INSERT_ID）
     pub const Rows = Cursor;
@@ -125,6 +141,11 @@ pub const Conn = struct {
     consumed: usize = 0,
     seq: u8 = 0,
     caps: u32 = 0,
+    // 取消用（cancel_token）：连的地址、服务器给的连接号、登录信息的一份拷贝（KILL QUERY 要另开一条连接登录）
+    addr: io.Address,
+    connection_id: u32 = 0,
+    login: Options = .{ .user = "" },
+    owns_login: bool = false, // login 里的字符串是拷过的（握手成功以后），close 时放
     // 最近一次 ERR 包：错误码、SQLSTATE、说明
     last_code: u16 = 0,
     last_state: [5]u8 = undefined,
@@ -135,13 +156,28 @@ pub const Conn = struct {
 
     pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
         const sock = try io.TcpStream.connect(stream_io, addr);
-        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .cache_max = opts.statement_cache as usize };
+        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         try c.handshake(opts);
+        c.login = .{ .user = mem.dupe(a, u8, opts.user), .password = mem.dupe(a, u8, opts.password), .database = mem.dupe(a, u8, opts.database), .statement_cache = 0 };
+        if (opts.tls) |t| c.login.tls = .{ .host = mem.dupe(a, u8, t.host), .roots = t.roots };
+        c.owns_login = true;
         return c;
     }
 
+    /// 取消这个连接上正在跑的查询用的令牌：值拷贝，可以交给别的线程。MySQL 没有协议层的取消：令牌另开一条连接、用同样的登录信息发 `KILL QUERY 连接号`
+    /// （同 go-sql-driver、mysql_async）。被取消的语句报错 1317（query execution was interrupted），`SLEEP()` 这类提前返回；令牌只在 Conn 关掉之前能用
+    pub fn cancel_token(self: *const Conn) CancelToken {
+        return .{ .addr = self.addr, .connection_id = self.connection_id, .login = self.login };
+    }
+
     pub fn close(self: *Conn) void {
+        if (self.owns_login) {
+            mem.free(self.a, self.login.user);
+            mem.free(self.a, self.login.password);
+            mem.free(self.a, self.login.database);
+            if (self.login.tls) |t| mem.free(self.a, t.host);
+        }
         for e in self.cache.items { mem.free(self.a, e.sql); }
         self.cache.deinit(); // 服务器随连接关闭放掉这些语句，不用逐个 CLOSE
         self.w.clear();
@@ -205,6 +241,7 @@ pub const Conn = struct {
             return error.server_error;
         }
         const h = try parse_handshake(first.body);
+        self.connection_id = h.connection_id;
         var caps: u32 = client_long_password | client_protocol_41 | client_transactions | client_secure_connection | client_multi_results | client_plugin_auth | client_plugin_auth_lenenc_client_data;
         if (opts.database.len != 0) caps |= client_connect_with_db;
         if (opts.tls != null) caps |= client_ssl;
