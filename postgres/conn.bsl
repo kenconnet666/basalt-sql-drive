@@ -65,15 +65,7 @@ pub const Result = struct {
 
     /// 命令标签（"UPDATE 3"、"DELETE 0"、"INSERT 0 2"）最后的数：影响的行数；SELECT 是行数，DDL 是 0
     pub fn affected_rows(self: *const Result) u64 {
-        var n: u64 = 0;
-        var mult: u64 = 1;
-        var i = self.tag.len;
-        while (i > 0 and self.tag[i - 1] >= '0' and self.tag[i - 1] <= '9') {
-            i -= 1;
-            n += (self.tag[i] - '0') as u64 * mult;
-            mult *= 10;
-        }
-        return n;
+        return tag_count(self.tag);
     }
 
     /// 第 row 行按位置解码成 Row（sql.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
@@ -98,27 +90,75 @@ const RowRef = struct {
     }
 };
 
-/// 统一契约的结果游标（sql.Rows）：在收齐了的 Result 上一行行走
-pub const Cursor = struct {
-    res: Result,
-    at: usize = 0, // 下一行
-    cur: usize = 0, // 当前行
+// 命令标签最后的数
+fn tag_count(tag: []const u8) u64 {
+    var n: u64 = 0;
+    var mult: u64 = 1;
+    var i = tag.len;
+    while (i > 0 and tag[i - 1] >= '0' and tag[i - 1] <= '9') {
+        i -= 1;
+        n += (tag[i] - '0') as u64 * mult;
+        mult *= 10;
+    }
+    return n;
+}
 
-    pub fn next(self: *Cursor) !bool {
-        if (self.at >= self.res.rows()) return false;
-        self.cur = self.at;
-        self.at += 1;
-        return true;
+/// 流式的结果（Conn.stream_params；也是统一契约的结果游标 sql.Rows）：next() 从连接上读下一条 DataRow，
+/// 当前行的值放在 cells 里（指着收包的缓冲，下一次 next 前有效）。读到 ReadyForQuery 是完；中途出错（ErrorResponse）
+/// 照样读到 ReadyForQuery 再报 server_error。deinit 把没读完的读掉，连接回到能发下一条的状态
+pub const Stream = struct {
+    conn: *Conn,
+    cached: ?usize,
+    cells: List(?[]const u8),
+    affected: u64 = 0, // 读完以后：命令标签里的行数（SELECT 是行数）
+    done: bool = false,
+
+    pub fn next(self: *Stream) !bool {
+        if (self.done) return false;
+        var failed = false;
+        while (true) {
+            const m = try self.conn.read_message();
+            if (m.kind == 'D') { // DataRow
+                if (failed) continue;
+                self.cells.clear();
+                var r = Reader{ .b = m.body };
+                const n = try r.int16();
+                for i in [0..n) {
+                    _ = i;
+                    self.cells.push(try r.value());
+                }
+                return true;
+            } else if (m.kind == 'C') {
+                var r = Reader{ .b = m.body };
+                self.affected = tag_count(r.cstr() catch ""); // 标签指着收包的缓冲：当场解析
+            } else if (m.kind == 'E') {
+                self.conn.remember_error(m.body);
+                failed = true;
+            } else if (m.kind == 'Z') {
+                self.done = true;
+                if (failed) {
+                    if (self.cached) |i| self.conn.forget(i);
+                    return error.server_error;
+                }
+                return false;
+            }
+        }
     }
 
-    pub fn column(self: *const Cursor, T: type, i: i32) !T {
-        return db.parse_text(T, self.res.get(self.cur, i as usize));
+    pub fn column(self: *const Stream, T: type, i: i32) !T {
+        const k = i as usize;
+        return db.parse_text(T, if (k < self.cells.items.len) self.cells.items[k] else null);
     }
 
-    pub fn deinit(self: *Cursor) void {
-        self.res.deinit();
+    pub fn deinit(self: *Stream) void {
+        while (!self.done) {
+            _ = self.next() catch break;
+        }
+        self.cells.deinit();
     }
 };
+
+pub const Cursor = Stream;
 
 const bool_text = db.BoolText{ .yes = "t", .no = "f" };
 
@@ -392,11 +432,11 @@ pub const Conn = struct {
         return .{ .affected = res.affected_rows() };
     }
 
-    /// 统一契约：有结果行的语句，给游标（结果是收齐了的）
+    /// 统一契约：有结果行的语句，给游标（流式：一行一行从连接上读）
     pub fn cursor(self: *Conn, text: []const u8, args: []const db.Value) !Cursor {
         var arena = mem.Arena.init(self.a);
         defer arena.deinit();
-        return .{ .res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text)) };
+        return self.stream_params(text, db.texts(arena.allocator(), args, bool_text));
     }
 
     pub fn query(self: *Conn, sql: []const u8) !Result {
@@ -408,6 +448,23 @@ pub const Conn = struct {
     /// 扩展查询协议、带参数（$1、$2…）：参数和结果都按文本传（text 格式，服务器按列类型转）；
     /// params 里 null 是 NULL。一条 Parse / Bind / Describe / Execute / Sync 流水线一次发出去。
     pub fn query_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Result {
+        const cached = try self.send_params(sql, params);
+        const res = self.collect() catch |e| {
+            if (cached) |i| self.forget(i); // 出错的语句不再信（Parse 没成、表结构变了、服务器重启过……）：下次重新 Parse
+            return e;
+        };
+        return res;
+    }
+
+    /// 同 query_params，但不先收齐：给一个流，next() 一行一行从连接上读（大结果集不占内存）。
+    /// 读完或 deinit 之前这个连接不能发别的查询；文本、字节的切片只到下一次 next 之前有效
+    pub fn stream_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Stream {
+        const cached = try self.send_params(sql, params);
+        return .{ .conn = self, .cached = cached, .cells = List(?[]const u8).init(self.a) };
+    }
+
+    // 发一条带参数的查询（Parse / Bind / Describe / Execute / Sync），回复留给调用的人读；给的是语句缓存里的下标（出错时要忘掉它）
+    fn send_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !?usize {
         // 语句缓存：命中就只发 Bind（不再 Parse）；没命中先 Parse 成一个新名字的预备语句并记下
         var name: []const u8 = "";
         var cached: ?usize = null;
@@ -446,11 +503,7 @@ pub const Conn = struct {
         self.w.execute("", 0);
         self.w.sync();
         try self.flush();
-        const res = self.collect() catch |e| {
-            if (cached) |i| self.forget(i); // 出错的语句不再信（Parse 没成、表结构变了、服务器重启过……）：下次重新 Parse
-            return e;
-        };
-        return res;
+        return cached;
     }
 
     // 淘汰最久没用的一条：名字排进 to_close，下一条查询顺带 Close

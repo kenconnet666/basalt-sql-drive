@@ -10,5 +10,5 @@
 | 5 | 连接串（`url.bsl`：`postgres://` / `postgresql://`、%XX、`sslmode`、`statement_cache`，不认识的参数报错；`connect_url` 查主机、逐个地址试连） | ✅（2026-12-21） |
 | 6 | 真数据库的测试（basalt-query 的 CI 三个容器并行）、和内存查询的差分测试（basalt-query/postgres/diff_test.bsl） | ✅ |
 | 7 | 取消（CancelRequest：`cancel_token()` / `CancelToken.cancel`，真库测过）✅；语句超时（Options.statement_timeout_ms，进启动消息、超时报 57014；连接串 statement_timeout、pplication_name）✅；（ping 做了：Conn.ping）、池用 sql.Pool（借出前 ping 空闲久的连接） | ⬜ |
-| 8 | 流式读行（不先收齐整个结果）、COPY、LISTEN / NOTIFY、批量 / 流水线 | ⬜ |
+| 8 | 流式读行（stream_params，统一契约的游标用它）✅；COPY、LISTEN / NOTIFY、批量 / 流水线 | ⬜ |
 | 9 | 统一契约（sql.Conn：`execute` / `cursor` / `ping`，`returning = true`，影响行数解析命令标签；contract_test.bsl） | ✅（2026-12-21） |

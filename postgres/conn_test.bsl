@@ -224,3 +224,44 @@ test "语句超时：statement_timeout_ms 进启动消息，超时的语句报 5
     r.deinit();
     try #expect(false); // 应该超时
 }
+
+test "流式读行：一行一行从连接上读；中途出错照样收尾报 server_error；没读完就 deinit 也能接着发下一条" {
+    var c = open() ?? return;
+    defer c.close();
+    try stream_all(&c);
+    try #expect(try stream_fails_midway(&c));
+    try stream_partly(&c);
+    var r = try c.query("select 42"); // 连接还能用
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "42");
+}
+
+fn stream_all(c: *Conn) !void {
+    var s = try c.stream_params("select g, 'r' || g from generate_series(1, $1::int) g", &.{"10000"});
+    defer s.deinit();
+    var n: i64 = 0;
+    var sum: i64 = 0;
+    while (try s.next()) {
+        n += 1;
+        sum += try s.column(i64, 0);
+        if (n == 10000) try #expect((try s.column([]const u8, 1)) == "r10000");
+    }
+    try #expect(n == 10000 and sum == 50005000 and s.affected == 10000);
+}
+
+// 第 5000 行除以 0：前面的行照给，最后报错（true）
+fn stream_fails_midway(c: *Conn) !bool {
+    var s = try c.stream_params("select 1 / (5000 - g) from generate_series(1, 10000) g", &.{});
+    defer s.deinit();
+    while (true) {
+        const more = s.next() catch return true;
+        if (!more) return false;
+    }
+}
+
+// 只读三行就不要了：deinit 把剩下的读掉
+fn stream_partly(c: *Conn) !void {
+    var s = try c.stream_params("select g from generate_series(1, 1000) g", &.{});
+    defer s.deinit();
+    for _ in [0..3) { _ = try s.next(); }
+}
