@@ -6,6 +6,8 @@ import sql as db;
 import std.core.time;
 import std.thread;
 import std.core.collections.{List};
+import std.core.mem;
+import .protocol.{array_text};
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -341,4 +343,20 @@ fn copy_back(c: *Conn) !void {
     defer all.deinit();
     while (try o.next()) |chunk| all.append_slice(chunk);
     try #expect(all.items == "1,one\n2,two\n3,\n" and o.rows == 3);
+}
+
+test "数组参数：array_text 写成数组字面量当文本参数传，any($1::int8[])、unnest 读回来一样" {
+    var c = open() ?? return;
+    defer c.close();
+    const a = c.a;
+    const ids = array_text(a, &[_]i64{ 3, 5, 8 });
+    defer mem.free(a, ids);
+    var r = try c.query_params("select count(*) from generate_series(1, 10) g where g = any($1::int8[])", &.{ids});
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "3");
+    const names = array_text(a, &[_]?[]const u8{ "a,b", "q\"t", null });
+    defer mem.free(a, names);
+    var s = try c.query_params("select string_agg(coalesce(x, '<null>'), '|' order by o) from unnest($1::text[]) with ordinality u(x, o)", &.{names});
+    defer s.deinit();
+    try #expect(s.get(0, 0).! == "a,b|q\"t|<null>");
 }

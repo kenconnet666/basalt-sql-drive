@@ -5,6 +5,7 @@ PostgreSQL 线协议 v3 的编解码（纯字节，不碰网络，能单独测�
 
 import std.core.collections.{List};
 import std.core.mem;
+import std.core.fmt;
 import std.core.testing;
 
 // ---------------------------------------------------------------- 写
@@ -368,4 +369,52 @@ test "ErrorResponse 的字段" {
     try #expect(error_field(body, 'C').! == "42P01");
     try #expect(error_field(body, 'M').! == "relation \"t\" does not exist");
     try #expect(error_field(body, 'D') == null);
+}
+
+/// 切片写成 PostgreSQL 的数组字面量（文本）：当一个文本参数传，SQL 里转成数组类型用，例如
+/// `conn.query_params("select * from t where id = any($1::int8[])", &.{ array_text(a, ids) })`。
+/// 元素是整数、浮点、布尔、字符串（一律加双引号，\ 和 " 前面加 \）、?T（null 写 NULL）
+pub fn array_text(a: mem.Allocator, items: []const $T) []const u8 {
+    var out = List(u8).init(a);
+    out.push('{');
+    for x, i in items, [0..) {
+        if (i != 0) out.push(',');
+        element_text(&out, x);
+    }
+    out.push('}');
+    return out.to_owned_slice();
+}
+
+fn element_text(out: *List(u8), x: $E) void {
+    const k = #type_kind(E);
+    if (k == .optional) {
+        if (x) |v| element_text(out, v) else out.append_slice("NULL");
+    } else if (k == .bool) {
+        out.push(if (x) 't' else 'f');
+    } else if (k == .int or k == .float) {
+        var buf: [64]u8 = undefined;
+        out.append_slice(fmt.buf_print(&buf, $"{x}") catch "");
+    } else if (E == []const u8 or E == []u8) {
+        out.push('"');
+        for ch in x {
+            if (ch == '"' or ch == '\\') out.push('\\');
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        #compile_error("postgres.array_text: elements are integers, floats, bools, strings or ?T of those");
+    }
+}
+
+test "数组字面量：整数、字符串（引号、反斜杠、逗号）、NULL、空数组" {
+    const a = testing.allocator();
+    const ints = array_text(a, &[_]i64{ 1, -2, 30 });
+    defer mem.free(a, ints);
+    try #expect(ints == "{1,-2,30}");
+    const strs = array_text(a, &[_]?[]const u8{ "a,b", "q\"t", "back\\slash", null });
+    defer mem.free(a, strs);
+    try #expect(strs == "{\"a,b\",\"q\\\"t\",\"back\\\\slash\",NULL}");
+    const none = array_text(a, &[_]i32{});
+    defer mem.free(a, none);
+    try #expect(none == "{}");
 }
