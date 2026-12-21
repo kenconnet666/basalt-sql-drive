@@ -93,6 +93,23 @@ test "带参数的查询（二进制协议）" {
     try #expect(row.sum == 42 and row.s == "it's" and row.n == null and row.b and row.f == 1.5 and row.d == "2026-12-20");
 }
 
+test "二进制协议里负的有符号整数（tiny / short / long / longlong）读对，不停下" {
+    var c = open() ?? return;
+    defer c.close();
+    var r = try c.query_args("select cast(? as signed) as a, cast(-7 as signed) as b", .{-9000000000 as i64});
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "-9000000000" and r.get(0, 1).! == "-7");
+    var d = try c.query("drop table if exists t_neg");
+    d.deinit();
+    var e = try c.query("create table t_neg(a tinyint, b smallint, c int, d bigint)");
+    e.deinit();
+    var i = try c.query("insert into t_neg values (-1, -300, -70000, -9000000000)");
+    i.deinit();
+    var q = try c.query_args("select a, b, c, d from t_neg where a < ?", .{0 as i64});
+    defer q.deinit();
+    try #expect(q.get(0, 0).! == "-1" and q.get(0, 1).! == "-300" and q.get(0, 2).! == "-70000" and q.get(0, 3).! == "-9000000000");
+}
+
 test "二进制的写入和读出" {
     var c = open() ?? return;
     defer c.close();

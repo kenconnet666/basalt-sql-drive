@@ -931,16 +931,16 @@ pub const Conn = struct {
     fn binary_value_text(self: *Conn, r: *Reader, ty: u8, uns: bool) !?[]const u8 {
         if (ty == 1) { // tiny
             const v = try r.int1();
-            return if (uns) self.show(v) else self.show(v as i8);
+            return if (uns) self.show(v) else self.show(#bit_cast(i8, v)); // 有符号的按位解释（as 会查范围，负数会停下）
         } else if (ty == 2 or ty == 13) { // short、year
             const v = try r.int2();
-            return if (uns) self.show(v) else self.show(v as i16);
+            return if (uns) self.show(v) else self.show(#bit_cast(i16, v));
         } else if (ty == 3 or ty == 9) { // long、int24
             const v = try r.int4();
-            return if (uns) self.show(v) else self.show(v as i32);
+            return if (uns) self.show(v) else self.show(#bit_cast(i32, v));
         } else if (ty == 8) { // longlong
             const v = try r.int8();
-            return if (uns) self.show(v) else self.show(v as i64);
+            return if (uns) self.show(v) else self.show(#bit_cast(i64, v));
         } else if (ty == 4) { // float
             const bits = try r.int4();
             const f: f32 = #bit_cast(f32, bits);

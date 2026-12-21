@@ -1,6 +1,8 @@
 //*
 一行结果怎么变成 basalt 的值（原来的 std.db，2026-12-21 并进这个仓库）：
 
+- `decode_owned(a, Row, src)`：同 decode，文本字段拷进 a（`[]u8` / `?[]u8` 的字段也认：结果行里要改的文本，比如查询里 `s.to_lower_ascii(a)` 的值）；
+  `all` / `one` 和 basalt-query 都用它；
 - `decode(Row, src)`：按位置把当前一行解码成结构体——Row 的字段顺序就是 select 的列顺序，每个字段向 src 要 `column(T, i)`；
   src 是驱动自己的行 / 语句（SQLite 的 `Stmt`、PG / MySQL 的结果游标），只要有 `fn column(self, T: type, i: i32) !T`；
 - 用户自己的类型靠钩子：`pub const DbType = i64;`、`pub fn from_db(x: DbType) Self`（或 `!Self`）读回来，写的一侧是 `to_db`（value.bsl 的 value_of）；
@@ -13,6 +15,7 @@
 *//
 
 import std.core.fmt;
+import std.core.mem;
 import std.core.time;
 import std.core.bytes;
 
@@ -30,6 +33,47 @@ pub fn decode(Row: type, src: $S) !Row {
         i += 1;
     }
     return out;
+}
+
+/// 同 decode，文本（`[]const u8`、`[]u8` 和它们的可选）拷进 a：结果在游标往下走以后还有效
+pub fn decode_owned(a: mem.Allocator, Row: type, src: $S) !Row {
+    if (#type_kind(Row) != .struct_) return read_owned(a, Row, src, 0);
+    var out: Row = undefined;
+    var i: i32 = 0;
+    for f in #fields(Row) {
+        if (#has_decl(f.type, "is_nested")) {
+            #field(out, f.name) = .{};
+            continue;
+        }
+        #field(out, f.name) = try read_owned(a, f.type, src, i);
+        i += 1;
+    }
+    return out;
+}
+
+/// 同 decode_keyed，文本拷进 a
+pub fn decode_keyed_owned(a: mem.Allocator, Row: type, Key: type, src: $S) !Keyed(Row, Key) {
+    var n: i32 = 0;
+    if (#type_kind(Row) != .struct_) {
+        n = 1;
+    } else {
+        for f in #fields(Row) {
+            if (!#has_decl(f.type, "is_nested")) n += 1;
+        }
+    }
+    const row = try decode_owned(a, Row, src);
+    const key = try read_owned(a, Key, src, n);
+    return .{ .row = row, .key = key };
+}
+
+// 文本读成 []const u8 再拷一份（拷出来的是 []u8，两种字段都能放）；别的同 read_column
+fn read_owned(a: mem.Allocator, F: type, src: $S, i: i32) !F {
+    if (F == []u8 or F == []const u8) return mem.dupe(a, u8, try src.column([]const u8, i));
+    if (F == ?[]u8 or F == ?[]const u8) {
+        const s = (try src.column(?[]const u8, i)) ?? return null;
+        return mem.dupe(a, u8, s);
+    }
+    return read_column(F, src, i);
 }
 
 /// 读第 i 列成 F。F 是用户自己的类型时靠钩子：`pub const DbType = i64;`（库里存的是什么）、`pub fn from_db(x: DbType) F` 或 `!F`（读回来，没有失败路径的不用写 !）；

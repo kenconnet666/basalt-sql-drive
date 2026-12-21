@@ -19,8 +19,8 @@
 
 import std.core.mem;
 import std.core.collections.{List};
-import .value.{Value, own};
-import .row.{decode};
+import .value.{Value};
+import .row.{decode_owned};
 
 /// execute 的结果
 pub const Exec = struct {
@@ -51,7 +51,7 @@ pub fn all(a: mem.Allocator, conn: *$C, text: []const u8, args: []const Value, R
     defer rows.deinit();
     var out = List(Row).init(a);
     while (try rows.next()) {
-        out.push(own(a, Row, try decode(Row, &rows)));
+        out.push(try decode_owned(a, Row, &rows));
     }
     return out.to_owned_slice();
 }
@@ -61,7 +61,7 @@ pub fn one(a: mem.Allocator, conn: *$C, text: []const u8, args: []const Value, R
     var rows = try conn.cursor(text, args);
     defer rows.deinit();
     if (!try rows.next()) return null;
-    return own(a, Row, try decode(Row, &rows));
+    return try decode_owned(a, Row, &rows);
 }
 
 /// 没有结果行的语句
