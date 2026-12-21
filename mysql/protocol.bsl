@@ -305,6 +305,9 @@ pub const client_connect_with_db: u32 = 0x8;
 pub const client_ssl: u32 = 0x800;
 pub const client_deprecate_eof: u32 = 0x1000000;
 
+/// 结束包的状态位：后面还有结果（CALL 存储过程的多个结果集）
+pub const server_more_results_exists: u16 = 0x0008;
+
 /// OK 包（0x00）：影响行数、最后插入的 id、状态、警告数
 pub const Ok = struct { affected_rows: u64, last_insert_id: u64, status: u16, warnings: u16 };
 

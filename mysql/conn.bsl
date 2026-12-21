@@ -16,7 +16,7 @@ import sql as db; // 统一抽象（契约、参数值、行解码）：本包�
 import std.core.fmt;
 import std.crypto.{RsaPublicKey, encrypt_oaep, Sha1};
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
-import .protocol.{client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
+import .protocol.{server_more_results_exists, client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
 
 const client_plugin_auth_lenenc_client_data: u32 = 0x200000;
 
@@ -108,7 +108,10 @@ pub const Stream = struct {
             return error.server_error;
         }
         if (first.body[0] == 0x00) {
-            self.affected = (try parse_ok(first.body)).affected_rows;
+            const ok = try parse_ok(first.body);
+            self.affected = ok.affected_rows;
+            c.more = (ok.status & server_more_results_exists) != 0;
+            try c.drain_more();
             try self.finish();
             return;
         }
@@ -152,6 +155,8 @@ pub const Stream = struct {
             return error.server_error;
         }
         if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
+            c.more = c.more_after(rp.body);
+            try c.drain_more(); // CALL：后面的结果读掉
             try self.finish();
             return false;
         }
@@ -226,6 +231,7 @@ pub const Conn = struct {
     consumed: usize = 0,
     seq: u8 = 0,
     caps: u32 = 0,
+    more: bool = false, // 刚读完的结果后面还有结果（结束包的 SERVER_MORE_RESULTS_EXISTS）
     // 取消用（cancel_token）：连的地址、服务器给的连接号、登录信息的一份拷贝（KILL QUERY 要另开一条连接登录）
     addr: io.Address,
     connection_id: u32 = 0,
@@ -508,10 +514,36 @@ pub const Conn = struct {
     }
 
     /// 文本查询（COM_QUERY）
+    /// 文本协议的查询。服务器回了好几个结果（CALL 存储过程）时给第一个、后面的读掉（要全部的用 query_all）
     pub fn query(self: *Conn, sql: []const u8) !Result {
         self.w.clear();
         self.w.com_query(sql);
         try self.flush();
+        var res = try self.read_text_result();
+        errdefer res.deinit();
+        try self.drain_more();
+        return res;
+    }
+
+    /// 同 query，但每个结果都要：CALL 存储过程的各个结果集、最后的 OK 都在里面（按顺序；用完各自 deinit 再 deinit 列表）
+    pub fn query_all(self: *Conn, sql: []const u8) !List(Result) {
+        self.w.clear();
+        self.w.com_query(sql);
+        try self.flush();
+        var out = List(Result).init(self.a);
+        errdefer {
+            for *r in out.items { r.deinit(); }
+            out.deinit();
+        }
+        while (true) {
+            out.push(try self.read_text_result());
+            if (!self.more) return out;
+        }
+    }
+
+    // 读一个文本结果（OK，或者列定义加行），结束包里记下后面还有没有结果（self.more）
+    fn read_text_result(self: *Conn) !Result {
+        self.more = false;
         var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
         errdefer res.deinit();
         const first = try self.read_packet();
@@ -524,6 +556,7 @@ pub const Conn = struct {
             const ok = try parse_ok(first.body);
             res.affected_rows = ok.affected_rows;
             res.last_insert_id = ok.last_insert_id;
+            self.more = (ok.status & server_more_results_exists) != 0;
             return res;
         }
         var r = Reader{ .b = first.body };
@@ -550,7 +583,10 @@ pub const Conn = struct {
                 self.remember_error(rp.body);
                 return error.server_error;
             }
-            if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) return res;
+            if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
+                self.more = self.more_after(rp.body);
+                return res;
+            }
             var rr = Reader{ .b = rp.body };
             for i in [0..ncols) {
                 _ = i;
@@ -568,6 +604,7 @@ pub const Conn = struct {
             return e;
         };
         errdefer res.deinit();
+        try self.drain_more(); // CALL：后面的结果读掉
         if (ex.hit == null) try self.close_stmt(ex.stmt_id); // 没进缓存的用完就关
         return res;
     }
@@ -583,6 +620,53 @@ pub const Conn = struct {
             return e;
         };
         return st;
+    }
+
+    // 结束包（EOF，或者 DEPRECATE_EOF 时 0xfe 开头的 OK）里的状态：后面还有没有结果
+    fn more_after(self: *const Conn, body: []const u8) bool {
+        var status: u16 = 0;
+        if ((self.caps & client_deprecate_eof) != 0) {
+            status = (parse_ok(body) catch return false).status;
+        } else if (body.len >= 5) { // EOF：0xfe、警告数、状态
+            status = (body[3] as u16) | ((body[4] as u16) << 8);
+        }
+        return (status & server_more_results_exists) != 0;
+    }
+
+    // 后面还有结果（self.more）：一个个读掉（文本、二进制的行都不解析，只跳过）；中间的错报出来
+    fn drain_more(self: *Conn) !void {
+        while (self.more) {
+            self.more = false;
+            const first = try self.read_packet();
+            if (first.body.len == 0) return error.bad_packet;
+            if (first.body[0] == 0xff) {
+                self.remember_error(first.body);
+                return error.server_error;
+            }
+            if (first.body[0] == 0x00) {
+                self.more = ((try parse_ok(first.body)).status & server_more_results_exists) != 0;
+                continue;
+            }
+            var r = Reader{ .b = first.body };
+            const ncols = ((try r.lenenc()) ?? return error.bad_packet) as usize;
+            for i in [0..ncols) {
+                _ = i;
+                _ = try self.read_packet();
+            }
+            if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
+            while (true) {
+                const rp = try self.read_packet();
+                if (rp.body.len == 0) return error.bad_packet;
+                if (rp.body[0] == 0xff) {
+                    self.remember_error(rp.body);
+                    return error.server_error;
+                }
+                if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
+                    self.more = self.more_after(rp.body);
+                    break;
+                }
+            }
+        }
     }
 
     // 出错的语句不再信：下次重新 PREPARE（没进缓存的直接关）
@@ -746,6 +830,7 @@ pub const Conn = struct {
 
     // COM_STMT_EXECUTE 的回复：OK、ERR 或者 列数 + 列定义 + 二进制行
     fn read_binary_result(self: *Conn) !Result {
+        self.more = false;
         var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
         errdefer res.deinit();
         const first = try self.read_packet();
@@ -758,6 +843,7 @@ pub const Conn = struct {
             const ok = try parse_ok(first.body);
             res.affected_rows = ok.affected_rows;
             res.last_insert_id = ok.last_insert_id;
+            self.more = (ok.status & server_more_results_exists) != 0;
             return res;
         }
         var r = Reader{ .b = first.body };
@@ -793,7 +879,10 @@ pub const Conn = struct {
                 self.remember_error(rp.body);
                 return error.server_error;
             }
-            if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) return res;
+            if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
+                self.more = self.more_after(rp.body);
+                return res;
+            }
             // 二进制行：0x00、NULL 位图（(列数 + 7 + 2) / 8 个字节，从第 2 位起）、非 NULL 的值
             var rr = Reader{ .b = rp.body };
             _ = try rr.int1();

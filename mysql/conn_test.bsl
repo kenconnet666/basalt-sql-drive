@@ -290,3 +290,38 @@ fn stream_partly(c: *Conn) !void {
     defer s.deinit();
     for _ in [0..3) { _ = try s.next(); }
 }
+
+test "多结果集：CALL 回两个结果集加一个 OK；query / query_params 给第一个、后面的读掉，连接接着能用；query_all 全给" {
+    var c = open() ?? return;
+    defer c.close();
+    try run(&c, "drop procedure if exists basalt_two");
+    try run(&c, "create procedure basalt_two() begin select 1 as a; select 'x' as b, 2 as c; end");
+    defer run(&c, "drop procedure basalt_two") catch {};
+    try first_only(&c, false);
+    try first_only(&c, true);
+    try all_results(&c);
+    var after = try c.query("select 42");
+    defer after.deinit();
+    try #expect(after.get(0, 0).! == "42");
+}
+
+fn run(c: *Conn, sql: []const u8) !void {
+    var r = try c.query(sql);
+    r.deinit();
+}
+
+fn first_only(c: *Conn, params: bool) !void {
+    var r = if (params) try c.query_params("call basalt_two()", &.{}) else try c.query("call basalt_two()");
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "1");
+}
+
+fn all_results(c: *Conn) !void {
+    var all = try c.query_all("call basalt_two()");
+    defer {
+        for *x in all.items { x.deinit(); }
+        all.deinit();
+    }
+    try #expect(all.items.len == 3);
+    try #expect(all.items[0].get(0, 0).! == "1" and all.items[1].get(0, 0).! == "x" and all.items[1].ncols == 2 and all.items[2].ncols == 0);
+}
