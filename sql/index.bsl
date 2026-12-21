@@ -10,7 +10,7 @@ sql：数据库驱动的统一抽象（这个仓库的另外三个包 sqlite / p
 *//
 
 pub import .conn.{Conn, Rows, Exec, all, one, exec};
-pub import .value.{Value, BoolText, value_of, texts, own, Many, is_decimal};
+pub import .value.{Value, BoolText, value_of, texts, own, Many, is_decimal, plain_utc};
 pub import .row.{decode, decode_owned, decode_keyed, decode_keyed_owned, decode_keyed2_owned, Keyed, Keyed2, read_column, parse_text};
 pub import .url.{parse_count, dial};
 pub import .pool.{Pool};

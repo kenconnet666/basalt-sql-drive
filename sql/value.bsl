@@ -74,8 +74,14 @@ pub fn is_decimal(T: type) bool {
     return T == d64 or T == d128 or T == d256 or T == d512;
 }
 
-/// 文本协议怎么写布尔（PostgreSQL 是 t / f，MySQL 是 1 / 0）
-pub const BoolText = struct { yes: []const u8, no: []const u8 };
+/// 文本协议怎么写布尔（PostgreSQL 是 t / f，MySQL 是 1 / 0）；plain_datetime：日期时间写成不带时区的 UTC（MySQL 的 DATETIME 不认 Z、偏移）
+pub const BoolText = struct { yes: []const u8, no: []const u8, plain_datetime: bool = false };
+
+/// 日期时间写成不带时区的 UTC：2026-03-04 05:06:07（MySQL 的 DATETIME 没有时区，约定存 UTC）
+pub fn plain_utc(a: mem.Allocator, x: time.DateTime) []const u8 {
+    const u = x.in_offset(0);
+    return fmt.alloc_print(a, $"{u.year:04}-{u.month:02}-{u.day:02} {u.hour:02}:{u.minute:02}:{u.second:02}");
+}
 
 /// 参数都写成文本（拷进 a；NULL 是 null）：文本协议的驱动（PostgreSQL 的扩展查询、MySQL 的预备语句按文本送）用
 pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]const u8 {
@@ -88,7 +94,7 @@ pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]cons
             .text => |x| mem.dupe(a, u8, x),
             .boolean => |x| mem.dupe(a, u8, if (x) b.yes else b.no),
             .date => |x| fmt.alloc_print(a, $"{x}"),
-            .datetime => |x| fmt.alloc_print(a, $"{x}"),
+            .datetime => |x| if (b.plain_datetime) plain_utc(a, x) else fmt.alloc_print(a, $"{x}"),
             .uuid => |x| fmt.alloc_print(a, $"{x}"),
             .dec => |x| fmt.alloc_print(a, $"{x}"),
             .many => #panic("sql: a list value only goes into IN (…); the ORM expands it"),

@@ -14,6 +14,7 @@ import std.io;
 import std.tls;
 import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.fmt;
+import std.core.time;
 import std.crypto.{RsaPublicKey, encrypt_oaep, Sha1};
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
 import .protocol.{server_more_results_exists, client_found_rows, client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
@@ -200,7 +201,7 @@ pub const Stream = struct {
 
 pub const Cursor = Stream;
 
-const bool_text = db.BoolText{ .yes = "1", .no = "0" };
+const bool_text = db.BoolText{ .yes = "1", .no = "0", .plain_datetime = true };
 
 /// Conn.cancel_token 给的：另开一条连接发一次 KILL QUERY
 pub const CancelToken = struct {
@@ -840,6 +841,8 @@ pub const Conn = struct {
             return mem.dupe(self.a, u8, if (v) "1" else "0");
         } else if (#type_kind(T) == .int or #type_kind(T) == .float) {
             return fmt.alloc_print(self.a, $"{v}");
+        } else if (T == time.DateTime) {
+            return db.plain_utc(self.a, v); // DATETIME 不认 Z、偏移：写成 UTC
         } else if ((comptime db.is_decimal(T)) or #has_method(T, "parse")) {
             return fmt.alloc_print(self.a, $"{v}"); // 十进制、Date / DateTime / Uuid：文本
         } else {
