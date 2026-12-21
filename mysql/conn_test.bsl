@@ -1,0 +1,212 @@
+// 连真的 MySQL（WSL 里的容器 mysql:lts，127.0.0.1:53306，用户 / 密码 / 库都是 basalt；没有就跳过）。
+// caching_sha2_password 要先在服务器缓存里：用 mysql 客户端以这个用户登录一次。
+import std.core.testing;
+import std.io;
+import std.tls;
+import std.db;
+
+fn open() ?Conn {
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
+}
+
+test "简单查询" {
+    var c = open() ?? {
+        io.println("skip: no MySQL on 127.0.0.1:53306");
+        return;
+    };
+    defer c.close();
+    var r = try c.query("select 1 as one, 'x' as s, null as n");
+    defer r.deinit();
+    try #expect(r.ncols == 3 and r.rows() == 1);
+    try #expect(r.get(0, 0).! == "1");
+    try #expect(r.get(0, 1).! == "x");
+    try #expect(r.get(0, 2) == null);
+    try #expect(r.names.items[1] == "s");
+}
+
+test "ping 和连接串：COM_PING 回 OK，connect_url 查 localhost 连上" {
+    var c = open() ?? return;
+    defer c.close();
+    try c.ping();
+    try c.ping(); // 连着发两次：OK 包读干净了，序号从 0 重来
+    var u = mysql_url("mysql://basalt:basalt@localhost:53306/basalt?statement_cache=4") ?? return;
+    defer u.close();
+    try u.ping();
+    var r = try u.query("select database()");
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "basalt");
+}
+
+fn mysql_url(text: []const u8) ?Conn {
+    return connect_url(testing.allocator(), io.blocking(), text) catch null;
+}
+
+test "DDL 和多行" {
+    var c = open() ?? return;
+    defer c.close();
+    var d = try c.query("drop table if exists t_basalt");
+    d.deinit();
+    var e = try c.query("create table t_basalt(id int primary key auto_increment, name varchar(20))");
+    e.deinit();
+    var i = try c.query("insert into t_basalt(name) values ('ada'), (null)");
+    defer i.deinit();
+    try #expect(i.affected_rows == 2);
+    var q = try c.query("select id, name from t_basalt order by id");
+    defer q.deinit();
+    try #expect(q.rows() == 2);
+    try #expect(q.get(0, 1).! == "ada" and q.get(1, 1) == null);
+}
+
+test "服务器的错误" {
+    var c = open() ?? return;
+    defer c.close();
+    var bad = c.query("select * from no_such_table") catch |e| {
+        try #expect(e == error.server_error);
+        try #expect(c.last_code == 1146);
+        return;
+    };
+    bad.deinit();
+    try #expect(false);
+}
+
+test "解码成结构体" {
+    var c = open() ?? return;
+    defer c.close();
+    var r = try c.query("select 'ada' as name, 36 as age, null as score, true as ok");
+    defer r.deinit();
+    const Row = struct { name: []const u8, age: i64, score: ?f64, ok: bool };
+    const row = try r.decode(Row, 0);
+    try #expect(row.name == "ada" and row.age == 36 and row.score == null and row.ok);
+}
+
+test "带参数的查询（二进制协议）" {
+    var c = open() ?? return;
+    defer c.close();
+    const none: ?i32 = null;
+    var r = try c.query_args("select cast(? as signed) + cast(? as signed) as sum, cast(? as char) as s, ? as n, cast(? as signed) as b, 1.5e0 as f, date('2026-12-20') as d", .{ 40 as i64, 2 as i64, "it's", none, true });
+    defer r.deinit();
+    const Row = struct { sum: i64, s: []const u8, n: ?i32, b: bool, f: f64, d: []const u8 };
+    const row = try r.decode(Row, 0);
+    try #expect(row.sum == 42 and row.s == "it's" and row.n == null and row.b and row.f == 1.5 and row.d == "2026-12-20");
+}
+
+test "二进制的写入和读出" {
+    var c = open() ?? return;
+    defer c.close();
+    var d = try c.query("drop table if exists t_bin");
+    d.deinit();
+    var e = try c.query("create table t_bin(id bigint unsigned primary key, name varchar(20), at datetime(3), score double)");
+    e.deinit();
+    var i = try c.query_args("insert into t_bin values (?, ?, ?, ?)", .{ 18446744073709551615 as u64, "ada", "2026-12-20 07:30:01.250", 2.5 as f64 });
+    defer i.deinit();
+    try #expect(i.affected_rows == 1);
+    var q = try c.query_args("select id, name, at, score from t_bin where id = ?", .{18446744073709551615 as u64});
+    defer q.deinit();
+    try #expect(q.get(0, 0).! == "18446744073709551615");
+    try #expect(q.get(0, 1).! == "ada");
+    try #expect(q.get(0, 2).! == "2026-12-20 07:30:01.250000");
+    try #expect(q.get(0, 3).! == "2.5");
+}
+
+// TLS：服务器是 WSL 里用同一份自签证书起的 MySQL 容器（127.0.0.1:53307，证书 tests/server.crt；没有就跳过）。
+// 这个用户没登录过，caching_sha2 的缓存是空的：第一次登录走的就是完整认证（在 TLS 上直接发密码）
+test "TLS：SSLRequest 升级、自签证书当根、完整认证、查询" {
+    const crt = #embed_file("tests/server.crt");
+    var store = tls.RootStore.init(testing.allocator());
+    defer store.deinit();
+    _ = store.add_pem(crt);
+    const roots = store.roots();
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+        io.println($"skip: TLS server on 127.0.0.1:53307 not usable ({#error_name(e)})");
+        return;
+    };
+    defer c.close();
+    io.println("TLS connected");
+    var r = try c.query("show session status like 'Ssl_cipher'");
+    defer r.deinit();
+    try #expect(r.get(0, 1).!.len > 0);
+}
+
+test "TLS：证书不认识时握手失败，不是悄悄降级" {
+    var store = tls.RootStore.init(testing.allocator());
+    defer store.deinit();
+    const roots = store.roots();
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+        io.println($"rejected as expected: {#error_name(e)}");
+        return;
+    };
+    c.close();
+    try #expect(false);
+}
+
+// 没有 TLS 的完整认证：用户刚建、不在服务器的 caching_sha2 缓存里，第一次登录要走 RSA 公钥加密密码
+// （测试容器：127.0.0.1:53306，root 密码 basalt；每次先重建用户，保证缓存是空的；没有容器就跳过）
+test "没有 TLS 的完整认证：向服务器要 RSA 公钥、OAEP 加密密码" {
+    var root = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "root", .password = "basalt", .database = "basalt" }) catch |e| {
+        io.println($"skip: MySQL root login failed ({#error_name(e)})");
+        return;
+    };
+    const setup = [_][]const u8{ "drop user if exists 'rsa_user'@'%'", "create user 'rsa_user'@'%' identified with caching_sha2_password by 's3cret-Pa55'", "grant select on basalt.* to 'rsa_user'@'%'", "flush privileges" };
+    for sql in setup {
+        var r = try root.query(sql);
+        r.deinit();
+    }
+    root.close();
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "rsa_user", .password = "s3cret-Pa55", .database = "basalt" }) catch |e| {
+        io.println($"full auth failed: {#error_name(e)}");
+        try #expect(false);
+        return;
+    };
+    defer c.close();
+    io.println("RSA full auth ok");
+    var r = try c.query("select current_user()");
+    defer r.deinit();
+    try #expect(r.get(0, 0).!.len > 0);
+    // 错的密码要被拒（不是卡住、也不是悄悄过）
+    var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "rsa_user", .password = "wrong", .database = "basalt" }) catch return;
+    bad.close();
+    try #expect(false);
+}
+
+fn open_with(opts_cache: u32) ?Conn {
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_cache = opts_cache }) catch null;
+}
+
+fn fails(c: *Conn, sql: []const u8, n: i64) bool {
+    var r = c.query_args(sql, .{n}) catch return true;
+    r.deinit();
+    return false;
+}
+
+fn one(c: *Conn, sql: []const u8, n: i64) !i64 {
+    var r = try c.query_args(sql, .{n});
+    defer r.deinit();
+    return db.parse_text(i64, r.get(0, 0));
+}
+
+test "语句缓存：同样的 SQL 只缓存一条、参数不串；满了淘汰、出错的语句被忘掉后还能用" {
+    var c = open_with(2) ?? return;
+    defer c.close();
+    for k in [0..5) {
+        const i = k as i64;
+        try #expect((try one(&c, "select ? + 1", i)) == i + 1);
+    }
+    try #expect(c.cache.items.len == 1);
+    try #expect((try one(&c, "select ? * 2", 5)) == 10);
+    try #expect((try one(&c, "select ? * 3", 5)) == 15);
+    try #expect(c.cache.items.len == 2); // 容量 2：第三条把最久没用的（+ 1）淘汰了
+    try #expect((try one(&c, "select ? + 1", 41)) == 42); // 被淘汰过的再来：重新 PREPARE
+    try #expect(fails(&c, "select * from no_such_table_xyz where id = ?", 1)); // PREPARE 就失败：不进缓存
+    try #expect(c.cache.items.len == 2);
+    try #expect((try one(&c, "select ? * 3", 6)) == 18);
+}
+
+test "语句缓存：statement_cache = 0 不缓存" {
+    var c = open_with(0) ?? return;
+    defer c.close();
+    for k in [0..3) {
+        const i = k as i64;
+        try #expect((try one(&c, "select ? + 1", i)) == i + 1);
+    }
+    try #expect(c.cache.items.len == 0);
+}
