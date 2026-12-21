@@ -26,8 +26,41 @@ import std.db;
 // 出错时的 error：open_failed、prepare_failed、bind_failed、step_failed、exec_failed、
 // type_mismatch（这一列的类型和 Row 的字段对不上）、out_of_range（值放不进目标类型）、out_of_memory
 
+// 语句缓存：每个连接最多缓存这么多条 prepare 好的语句（按 SQL 文本找，满了淘汰最久没用的）
+const cache_size = 32;
+
+const Slot = struct {
+    sql: ?[*:0]u8 = null, // SQL 文本的拷贝（c_allocator 里，后面跟着 0）
+    len: usize = 0,
+    st: ?*c.stmt = null,
+    busy: bool = false, // 借出去了还没还
+    used: u64 = 0, // 最近一次借的时刻（Db.clock）
+};
+
+/// 借来的语句（Db.lease）：用完调 done()。缓存里的还回去（重置、清掉绑定），不在缓存里的（同一条正被借着）直接 finalize
+pub const Lease = struct {
+    st: Stmt,
+    slot: ?usize,
+
+    pub fn stmt(self: *Lease) *Stmt {
+        return &self.st;
+    }
+
+    pub fn done(self: *Lease) void {
+        if (self.slot) |i| {
+            self.st.reset();
+            self.st.clear_bindings();
+            self.st.db.slots[i].busy = false;
+        } else {
+            self.st.finalize();
+        }
+    }
+};
+
 pub const Db = struct {
     handle: ?*c.sqlite3,
+    slots: [cache_size]Slot = #zero([cache_size]Slot),
+    clock: u64 = 0,
 
     pub fn open(path: [:0]const u8) !Db {
         var h: ?*c.sqlite3 = null;
@@ -39,6 +72,11 @@ pub const Db = struct {
     }
 
     pub fn close(self: *Db) void {
+        for *sl in &self.slots {
+            if (sl.st != null) _ = c.finalize(sl.st);
+            if (sl.sql) |p| cstr.free_z(mem.c_allocator(), p[0..sl.len] as [:0]const u8);
+            sl.* = .{};
+        }
         _ = c.close(self.handle);
         self.handle = null;
     }
@@ -58,6 +96,52 @@ pub const Db = struct {
         var st: ?*c.stmt = null;
         if (c.prepare_v2(self.handle, sql.ptr, sql.len as i32, &st, null) != c.OK) return error.prepare_failed;
         return .{ .handle = st, .db = self };
+    }
+
+    /// 借一条带缓存的语句：同样的 SQL 文本第二次起不用再 prepare（参数不进缓存的键，值是每次绑的）。借出去的在 done() 之前不会被淘汰；
+    /// 同一条正被借着时再借，给一条不进缓存的新语句（done() 时 finalize）
+    pub fn lease(self: *Db, sql: []const u8) !Lease {
+        self.clock += 1;
+        var victim: usize = cache_size; // 空槽，或者最久没用的不忙的槽
+        var oldest: u64 = 0xffff_ffff_ffff_ffff;
+        for i in [0..cache_size) {
+            const sl = &self.slots[i];
+            if (sl.sql) |p| {
+                if (sl.len == sql.len and p[0..sl.len] == sql) {
+                    if (sl.busy) return self.lease_uncached(sql);
+                    sl.busy = true;
+                    sl.used = self.clock;
+                    return .{ .st = .{ .handle = sl.st, .db = self }, .slot = i };
+                }
+                if (!sl.busy and sl.used < oldest) {
+                    oldest = sl.used;
+                    victim = i;
+                }
+            } else if (victim == cache_size or oldest != 0) {
+                victim = i; // 空槽优先
+                oldest = 0;
+            }
+        }
+        if (victim == cache_size) return self.lease_uncached(sql); // 全忙
+        const copy = cstr.dupe_z(mem.c_allocator(), sql);
+        var st: ?*c.stmt = null;
+        if (c.prepare_v2(self.handle, copy.ptr, copy.len as i32, &st, null) != c.OK) {
+            cstr.free_z(mem.c_allocator(), copy);
+            return error.prepare_failed;
+        }
+        const sl = &self.slots[victim];
+        if (sl.st != null) _ = c.finalize(sl.st);
+        if (sl.sql) |p| cstr.free_z(mem.c_allocator(), p[0..sl.len] as [:0]const u8);
+        sl.* = .{ .sql = copy.ptr, .len = copy.len, .st = st, .busy = true, .used = self.clock };
+        return .{ .st = .{ .handle = st, .db = self }, .slot = victim };
+    }
+
+    fn lease_uncached(self: *Db, sql: []const u8) !Lease {
+        const copy = cstr.dupe_z(mem.c_allocator(), sql);
+        defer cstr.free_z(mem.c_allocator(), copy);
+        var st: ?*c.stmt = null;
+        if (c.prepare_v2(self.handle, copy.ptr, copy.len as i32, &st, null) != c.OK) return error.prepare_failed;
+        return .{ .st = .{ .handle = st, .db = self }, .slot = null };
     }
 
     pub fn last_insert_rowid(self: *const Db) i64 {
