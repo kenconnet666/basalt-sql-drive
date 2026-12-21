@@ -90,6 +90,7 @@ fn bind_values(st: *Stmt, args: []const db.Value) !void {
             .int => |x| try st.bind(at, x),
             .float => |x| try st.bind(at, x),
             .text => |x| try st.bind(at, x),
+            .bytes => |x| try st.bind_blob(at, x),
             .boolean => |x| try st.bind(at, x),
             .date => |x| try st.bind(at, x),
             .datetime => |x| try st.bind(at, x),
@@ -322,6 +323,15 @@ pub const Stmt = struct {
             // 文本 / 字节：交给 SQLite 复制（自己在 SQLite 的分配器里拷一份，用 sqlite3_free 释放，效果同 SQLITE_TRANSIENT）
             rc = bind_copy(self.handle, i, v);
         }
+        if (rc == c.NOMEM) return error.out_of_memory;
+        if (rc != c.OK) return error.bind_failed;
+    }
+
+    /// 绑二进制（BLOB）：SQLite 拷一份（同 bind_copy）
+    pub fn bind_blob(self: *Stmt, i: i32, v: []const u8) !void {
+        const raw = c.malloc64(if (v.len == 0) 1 else v.len) ?? return error.out_of_memory;
+        mem.copy((raw as [*]u8)[0..v.len], v);
+        const rc = c.bind_blob64(self.handle, i, raw, v.len, c.free);
         if (rc == c.NOMEM) return error.out_of_memory;
         if (rc != c.OK) return error.bind_failed;
     }

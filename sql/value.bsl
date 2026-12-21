@@ -1,7 +1,7 @@
 //*
 交给驱动的参数值，和结果里文本的拷贝。
 
-- `Value`：一个参数（NULL、整数、浮点、文本、布尔、日期、日期时间、UUID）；ORM（basalt-query）渲染出的 SQL 带的参数就是它，驱动按自己的协议绑
+- `Value`：一个参数（NULL、整数、浮点、文本、二进制、布尔、日期、日期时间、UUID、十进制）；ORM（basalt-query）渲染出的 SQL 带的参数就是它，驱动按自己的协议绑
   （SQLite 按类型绑，PostgreSQL / MySQL 走文本：`texts`）；
 - `value_of(v)`：basalt 的值转成 Value，用户自己的类型走写的一侧的钩子 `to_db`（读的一侧在 row.bsl）；
 - `own(a, Row, row)`：驱动给的文本 / 字节切片只到下一次取行或者结果放掉前有效，把一行里的这类字段拷进 a。
@@ -18,6 +18,7 @@ pub const Value = union(enum) {
     int: i64,
     float: f64,
     text: []const u8,
+    bytes: []const u8, // 二进制（ORM 的 @Column(.{ .store = .bytes })）：SQLite 绑 BLOB，PostgreSQL 写成 \x 十六进制（文本协议里不能有 0 字节），MySQL 原样送
     boolean: bool,
     date: time.Date, // 日期、日期时间、UUID：驱动按自己的写法绑（SQLite 是 ISO 文本，PG / MySQL 走文本协议）
     datetime: time.DateTime,
@@ -74,8 +75,18 @@ pub fn is_decimal(T: type) bool {
     return T == d64 or T == d128 or T == d256 or T == d512;
 }
 
-/// 文本协议怎么写布尔（PostgreSQL 是 t / f，MySQL 是 1 / 0）；plain_datetime：日期时间写成不带时区的 UTC（MySQL 的 DATETIME 不认 Z、偏移）
-pub const BoolText = struct { yes: []const u8, no: []const u8, plain_datetime: bool = false };
+/// 文本协议怎么写布尔（PostgreSQL 是 t / f，MySQL 是 1 / 0）；plain_datetime：日期时间写成不带时区的 UTC（MySQL 的 DATETIME 不认 Z、偏移）；
+/// hex_bytes：二进制写成 \x 加十六进制（PostgreSQL 的 bytea 的文本写法）
+pub const BoolText = struct { yes: []const u8, no: []const u8, plain_datetime: bool = false, hex_bytes: bool = false };
+
+/// 二进制写成 PostgreSQL 的 bytea 文本：\x 加小写十六进制
+pub fn hex_text(a: mem.Allocator, x: []const u8) []const u8 {
+    const out = mem.alloc(a, u8, 2 + x.len * 2);
+    out[0] = '\\';
+    out[1] = 'x';
+    _ = bytes.hex.encode(out[2..], x);
+    return out;
+}
 
 /// 日期时间写成不带时区的 UTC：2026-03-04 05:06:07（MySQL 的 DATETIME 没有时区，约定存 UTC）
 pub fn plain_utc(a: mem.Allocator, x: time.DateTime) []const u8 {
@@ -92,6 +103,7 @@ pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]cons
             .int => |x| fmt.alloc_print(a, $"{x}"),
             .float => |x| fmt.alloc_print(a, $"{x}"),
             .text => |x| mem.dupe(a, u8, x),
+            .bytes => |x| if (b.hex_bytes) hex_text(a, x) else mem.dupe(a, u8, x),
             .boolean => |x| mem.dupe(a, u8, if (x) b.yes else b.no),
             .date => |x| fmt.alloc_print(a, $"{x}"),
             .datetime => |x| if (b.plain_datetime) plain_utc(a, x) else fmt.alloc_print(a, $"{x}"),

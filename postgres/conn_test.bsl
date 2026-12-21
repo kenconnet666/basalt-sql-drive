@@ -360,3 +360,21 @@ test "数组参数：array_text 写成数组字面量当文本参数传，any($1
     defer s.deinit();
     try #expect(s.get(0, 0).! == "a,b|q\"t|<null>");
 }
+
+test "bytea：参数写成 \\x 十六进制（带 0 字节）；一次收齐的结果和流里读回来都是原来的字节" {
+    var c = open() ?? return;
+    defer c.close();
+    const a = c.a;
+    const raw = [_]u8{ 0, 1, 254, 255, 0 };
+    const p = db.hex_text(a, raw[0..]);
+    defer mem.free(a, p);
+    try #expect(p == "\\x0001feff00");
+    var r = try c.query_params("select $1::bytea, length($1::bytea), ''::bytea, null::bytea", &.{p});
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == raw[0..] and r.get(0, 1).! == "5" and r.get(0, 2).!.len == 0 and r.get(0, 3) == null);
+    var st = try c.stream_params("select $1::bytea, 'x'::text, $1::bytea", &.{p});
+    defer st.deinit();
+    try #expect(try st.next());
+    try #expect((try st.column([]const u8, 0)) == raw[0..] and (try st.column([]const u8, 1)) == "x" and (try st.column([]const u8, 2)) == raw[0..]);
+    try #expect(!(try st.next()));
+}

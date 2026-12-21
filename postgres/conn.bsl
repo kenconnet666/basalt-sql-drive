@@ -9,6 +9,7 @@ PostgreSQL 连接：TCP（std.io.net，阻塞或事件的 Io 都行）、启动�
 *//
 
 import std.core.collections.{List};
+import std.core.bytes;
 import std.core.mem;
 import std.io;
 import std.tls;
@@ -197,6 +198,8 @@ pub const Stream = struct {
     conn: *Conn,
     cached: ?usize,
     cells: List(?[]const u8),
+    bin: List(bool), // 哪几列是 bytea（RowDescription 里的类型）：读到的 \x 十六进制解成字节
+    buf: []u8 = &.{}, // 当前行 bytea 列解出来的字节（下一次 next 前有效）
     affected: u64 = 0, // 读完以后：命令标签里的行数（SELECT 是行数）
     done: bool = false,
 
@@ -214,7 +217,19 @@ pub const Stream = struct {
                     _ = i;
                     self.cells.push(try r.value());
                 }
+                try self.unhex();
                 return true;
+            } else if (m.kind == 'T') { // RowDescription：记下 bytea 列
+                self.bin.clear();
+                var r = Reader{ .b = m.body };
+                const n = try r.int16();
+                for i in [0..n) {
+                    _ = i;
+                    _ = try r.cstr();
+                    _ = try r.take(6); // 表 oid、列号
+                    self.bin.push(try r.int32() == bytea_oid);
+                    _ = try r.take(8); // 长度、修饰、格式
+                }
             } else if (m.kind == 'C') {
                 var r = Reader{ .b = m.body };
                 self.affected = tag_count(r.cstr() catch ""); // 标签指着收包的缓冲：当场解析
@@ -237,17 +252,64 @@ pub const Stream = struct {
         return db.parse_text(T, if (k < self.cells.items.len) self.cells.items[k] else null);
     }
 
+    // 当前行的 bytea 列：\x 十六进制解进 buf（一次分够，几列的切片都指着它）
+    fn unhex(self: *Stream) !void {
+        var total: usize = 0;
+        for b, i in self.bin.items, [0..) {
+            if (b and i < self.cells.items.len) {
+                if (self.cells.items[i]) |v| total += bytea_len(v);
+            }
+        }
+        if (total == 0) return;
+        const a = self.conn.a;
+        if (total > self.buf.len) {
+            if (self.buf.len != 0) mem.free(a, self.buf);
+            self.buf = mem.alloc(a, u8, total);
+        }
+        var at: usize = 0;
+        for b, i in self.bin.items, [0..) {
+            if (!b or i >= self.cells.items.len) continue;
+            const v = self.cells.items[i] ?? continue;
+            const out = try bytea_decode(self.buf[at..], v);
+            self.cells.items[i] = out;
+            at += out.len;
+        }
+    }
+
     pub fn deinit(self: *Stream) void {
         while (!self.done) {
             _ = self.next() catch break;
         }
         self.cells.deinit();
+        self.bin.deinit();
+        if (self.buf.len != 0) mem.free(self.conn.a, self.buf);
     }
 };
 
 pub const Cursor = Stream;
 
-const bool_text = db.BoolText{ .yes = "t", .no = "f" };
+const bytea_oid: u32 = 17;
+
+// bytea 的文本是不是默认的 hex 写法（\x0a1b…）；不是的（bytea_output = escape）原样当字节
+fn is_hex_bytea(v: []const u8) bool {
+    return v.len >= 2 and v[0] == '\\' and v[1] == 'x';
+}
+
+// 解出来有几个字节
+fn bytea_len(v: []const u8) usize {
+    return if (is_hex_bytea(v)) (v.len - 2) / 2 else v.len;
+}
+
+// bytea 的文本解成字节，写进 out（要 bytea_len(v) 个字节）
+fn bytea_decode(out: []u8, v: []const u8) ![]const u8 {
+    if (!is_hex_bytea(v)) {
+        mem.copy(out[0..v.len], v);
+        return out[0..v.len];
+    }
+    return bytes.hex.decode(out, v[2..]) catch return error.bad_value;
+}
+
+const bool_text = db.BoolText{ .yes = "t", .no = "f", .hex_bytes = true };
 
 /// Conn.cancel_token 给的：发一次取消请求（不读回复，服务器发完就关）
 pub const CancelToken = struct {
@@ -632,7 +694,7 @@ pub const Conn = struct {
     /// 读完或 deinit 之前这个连接不能发别的查询；文本、字节的切片只到下一次 next 之前有效
     pub fn stream_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Stream {
         const cached = try self.send_params(sql, params);
-        return .{ .conn = self, .cached = cached, .cells = List(?[]const u8).init(self.a) };
+        return .{ .conn = self, .cached = cached, .cells = List(?[]const u8).init(self.a), .bin = List(bool).init(self.a) };
     }
 
     // 发一条带参数的查询（Parse / Bind / Describe / Execute / Sync），回复留给调用的人读；给的是语句缓存里的下标（出错时要忘掉它）
@@ -725,6 +787,8 @@ pub const Conn = struct {
     // 收一个查询的全部回复，直到 ReadyForQuery
     fn collect(self: *Conn) !Result {
         var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        var bin = List(bool).init(self.a); // 哪几列是 bytea
+        defer bin.deinit();
         errdefer res.deinit();
         var failed = false;
         while (true) {
@@ -733,18 +797,32 @@ pub const Conn = struct {
                 var r = Reader{ .b = m.body };
                 const n = try r.int16();
                 res.ncols = n as usize;
+                bin.clear();
                 for i in [0..n) {
                     _ = i;
                     const name = try r.cstr();
-                    _ = try r.take(18); // 表 oid、列号、类型 oid、长度、修饰、格式
+                    _ = try r.take(6); // 表 oid、列号
+                    bin.push(try r.int32() == bytea_oid);
+                    _ = try r.take(8); // 长度、修饰、格式
                     res.names.push(mem.dupe(self.a, u8, name));
                 }
             } else if (m.kind == 'D') { // DataRow
                 var r = Reader{ .b = m.body };
                 const n = try r.int16();
                 for i in [0..n) {
-                    _ = i;
-                    if (try r.value()) |v| res.cells.push(mem.dupe(self.a, u8, v)) else res.cells.push(null);
+                    const v = (try r.value()) ?? {
+                        res.cells.push(null);
+                        continue;
+                    };
+                    if (i < bin.items.len and bin.items[i]) { // bytea：\x 十六进制解成字节
+                        const out = mem.alloc(self.a, u8, bytea_len(v));
+                        res.cells.push(bytea_decode(out, v) catch {
+                            mem.free(self.a, out);
+                            return error.bad_value;
+                        });
+                    } else {
+                        res.cells.push(mem.dupe(self.a, u8, v));
+                    }
                 }
             } else if (m.kind == 'C') { // CommandComplete
                 var r = Reader{ .b = m.body };
