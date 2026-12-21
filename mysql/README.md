@@ -2,8 +2,8 @@
 
 MySQL / MariaDB driver for the basalt language: the client/server protocol implemented in basalt (no libmysqlclient), TLS, caching_sha2_password / mysql_native_password, binary prepared statements.
 
-> 状态：骨架（2026-12-20 建仓）。设计见 [docs/design.md](docs/design.md)，进度见 [docs/plan.md](docs/plan.md)。
-> Status: skeleton. [basalt](https://github.com/kenconnet666/basalt) is a self-hosted systems language; this is one of its database drivers (with `basalt-sqlite`, `basalt-postgres`, `basalt-mysql`).
+> 设计见 [docs/design.md](docs/design.md)，进度见 [docs/plan.md](docs/plan.md)。
+> basalt-sql-drive 仓库的 `mysql` 包（统一抽象在同仓库的 `sql` 包，见仓库根的 README 和 docs/design.md）。
 
 ## 接法
 
@@ -13,7 +13,7 @@ MySQL / MariaDB driver for the basalt language: the client/server protocol imple
 
 ## 依赖
 
-std.io.net、std.tls、std.crypto（SHA-1、SHA-256）。三个驱动共用的部分（驱动协议、行解码、连接池、URI、错误种类、类型映射的钩子）放在 basalt 的 `std.db`，见 basalt 仓库的 `docs/query.md`。
+std.io.net、std.tls、std.crypto（SHA-1、SHA-256）。同仓库的 `sql` 包（统一契约、参数值、行解码和类型钩子、连接串的公共部分、连接池）。
 
 ## 许可证
 
