@@ -86,27 +86,111 @@ const RowRef = struct {
     }
 };
 
-/// 统一契约的结果游标（sql.Rows）：在收齐了的 Result 上一行行走
-pub const Cursor = struct {
-    res: Result,
-    at: usize = 0, // 下一行
-    cur: usize = 0, // 当前行
+/// 流式的结果（Conn.stream_params；也是统一契约的结果游标 sql.Rows）：列定义在开头读好，next() 从连接上读下一个二进制行、
+/// 值转成文本放在 cells 里（下一次 next 前有效）。读到 EOF / OK 是完；ERR 报 server_error。deinit 把没读完的读掉、
+/// 没进缓存的语句关掉，连接回到能发下一条的状态
+pub const Stream = struct {
+    conn: *Conn,
+    ex: Conn.Executed,
+    types: List(u8),
+    unsigned: List(bool),
+    cells: List(?[]const u8),
+    ncols: usize = 0,
+    affected: u64 = 0, // 没有结果集的语句：OK 包里的影响行数
+    done: bool = false,
 
-    pub fn next(self: *Cursor) !bool {
-        if (self.at >= self.res.rows()) return false;
-        self.cur = self.at;
-        self.at += 1;
+    fn read_header(self: *Stream) !void {
+        const c = self.conn;
+        const first = try c.read_packet();
+        if (first.body.len == 0) return error.bad_packet;
+        if (first.body[0] == 0xff) {
+            c.remember_error(first.body);
+            return error.server_error;
+        }
+        if (first.body[0] == 0x00) {
+            self.affected = (try parse_ok(first.body)).affected_rows;
+            try self.finish();
+            return;
+        }
+        var r = Reader{ .b = first.body };
+        self.ncols = ((try r.lenenc()) ?? return error.bad_packet) as usize;
+        for i in [0..self.ncols) {
+            _ = i;
+            const cp = try c.read_packet();
+            var cr = Reader{ .b = cp.body };
+            for k in [0..6) { _ = k; _ = try cr.lenenc_str(); } // catalog、schema、table、org_table、name、org_name
+            _ = try cr.lenenc(); // 固定部分的长度
+            _ = try cr.int2(); // 字符集
+            _ = try cr.int4(); // 列长
+            self.types.push(try cr.int1());
+            self.unsigned.push(((try cr.int2()) & 0x20) != 0);
+        }
+        if ((c.caps & client_deprecate_eof) == 0) _ = try c.read_packet();
+    }
+
+    fn clear_row(self: *Stream) void {
+        for v in self.cells.items { if (v) |x| mem.free(self.conn.a, x); }
+        self.cells.clear();
+    }
+
+    // 读完了：没进缓存的语句关掉
+    fn finish(self: *Stream) !void {
+        self.done = true;
+        if (self.ex.hit == null) try self.conn.close_stmt(self.ex.stmt_id);
+    }
+
+    pub fn next(self: *Stream) !bool {
+        if (self.done) return false;
+        self.clear_row();
+        const c = self.conn;
+        const rp = try c.read_packet();
+        if (rp.body.len == 0) return error.bad_packet;
+        if (rp.body[0] == 0xff) {
+            c.remember_error(rp.body);
+            self.done = true;
+            c.drop_failed(self.ex);
+            return error.server_error;
+        }
+        if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
+            try self.finish();
+            return false;
+        }
+        // 二进制行：0x00、NULL 位图（(列数 + 7 + 2) / 8 个字节，从第 2 位起）、非 NULL 的值
+        var rr = Reader{ .b = rp.body };
+        _ = try rr.int1();
+        const bm = try rr.take((self.ncols + 9) / 8);
+        for i in [0..self.ncols) {
+            const bit = i + 2;
+            if ((bm[bit / 8] & ((1 << (bit % 8)) as u8)) != 0) {
+                self.cells.push(null);
+            } else {
+                self.cells.push(try c.binary_value_text(&rr, self.types.items[i], self.unsigned.items[i]));
+            }
+        }
         return true;
     }
 
-    pub fn column(self: *const Cursor, T: type, i: i32) !T {
-        return db.parse_text(T, self.res.get(self.cur, i as usize));
+    pub fn column(self: *const Stream, T: type, i: i32) !T {
+        const k = i as usize;
+        return db.parse_text(T, if (k < self.cells.items.len) self.cells.items[k] else null);
     }
 
-    pub fn deinit(self: *Cursor) void {
-        self.res.deinit();
+    fn free_lists(self: *Stream) void {
+        self.clear_row();
+        self.cells.deinit();
+        self.types.deinit();
+        self.unsigned.deinit();
+    }
+
+    pub fn deinit(self: *Stream) void {
+        while (!self.done) {
+            _ = self.next() catch break;
+        }
+        self.free_lists();
     }
 };
+
+pub const Cursor = Stream;
 
 const bool_text = db.BoolText{ .yes = "1", .no = "0" };
 
@@ -416,11 +500,11 @@ pub const Conn = struct {
         return .{ .affected = res.affected_rows, .last_insert_id = res.last_insert_id as i64 };
     }
 
-    /// 统一契约：有结果行的语句，给游标（结果是收齐了的）
+    /// 统一契约：有结果行的语句，给游标（流式：一行一行从连接上读）
     pub fn cursor(self: *Conn, text: []const u8, args: []const db.Value) !Cursor {
         var arena = mem.Arena.init(self.a);
         defer arena.deinit();
-        return .{ .res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text)) };
+        return self.stream_params(text, db.texts(arena.allocator(), args, bool_text));
     }
 
     /// 文本查询（COM_QUERY）
@@ -478,7 +562,36 @@ pub const Conn = struct {
     /// 带参数的查询：COM_STMT_PREPARE / EXECUTE / CLOSE（二进制协议）；参数按文本送（类型 var_string，服务器转），null 是 NULL；
     /// 结果的二进制值转成文本放进 Result（整数、浮点、日期时间、字符串……），所以和 query 一样用 get / decode 读
     pub fn query_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Result {
-        // 语句缓存：命中直接 EXECUTE；没命中 PREPARE 一次、把语句号记下（缓存关着就用完 CLOSE）
+        const ex = try self.send_execute(sql, params);
+        var res = self.read_binary_result() catch |e| {
+            self.drop_failed(ex);
+            return e;
+        };
+        errdefer res.deinit();
+        if (ex.hit == null) try self.close_stmt(ex.stmt_id); // 没进缓存的用完就关
+        return res;
+    }
+
+    /// 同 query_params，但不先收齐：给一个流，next() 一行一行从连接上读（大结果集不占内存）。
+    /// 读完或 deinit 之前这个连接不能发别的查询；当前行的值到下一次 next 前有效
+    pub fn stream_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Stream {
+        const ex = try self.send_execute(sql, params);
+        var st = Stream{ .conn = self, .ex = ex, .types = List(u8).init(self.a), .unsigned = List(bool).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        errdefer st.free_lists();
+        st.read_header() catch |e| {
+            self.drop_failed(ex);
+            return e;
+        };
+        return st;
+    }
+
+    // 出错的语句不再信：下次重新 PREPARE（没进缓存的直接关）
+    fn drop_failed(self: *Conn, ex: Executed) void {
+        if (ex.hit) |i| self.forget(i) else self.close_stmt(ex.stmt_id) catch {};
+    }
+
+    // COM_STMT_EXECUTE 发出去（语句缓存：命中直接 EXECUTE；没命中 PREPARE 一次、把语句号记下，缓存关着的用完 CLOSE），回复留给调用的人读
+    fn send_execute(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Executed {
         var hit: ?usize = null;
         if (self.cache_max > 0) {
             self.cache_clock += 1;
@@ -537,14 +650,10 @@ pub const Conn = struct {
         }
         self.w.end(at);
         try self.flush();
-        var res = self.read_binary_result() catch |e| {
-            if (hit) |i| self.forget(i) else self.close_stmt(stmt_id) catch {}; // 出错的语句不再信：下次重新 PREPARE
-            return e;
-        };
-        errdefer res.deinit();
-        if (hit == null) try self.close_stmt(stmt_id); // 没进缓存的用完就关
-        return res;
+        return .{ .hit = hit, .stmt_id = stmt_id };
     }
+
+    const Executed = struct { hit: ?usize, stmt_id: u32 };
 
     const Prepared = struct { id: u32, nparams: u16 };
 

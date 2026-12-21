@@ -260,3 +260,33 @@ test "语句超时：statement_timeout_ms 设会话的 max_execution_time，超�
     // 有的版本里被打断的 SLEEP 不报错、返回 1：也算提前结束
     try #expect(started.elapsed().ms() < 3000 and r.get(0, 0).![0] == '1');
 }
+
+test "流式读行：一行一行从连接上读；没读完就 deinit 也能接着发下一条" {
+    var c = open() ?? return;
+    defer c.close();
+    try stream_all(&c);
+    try stream_partly(&c);
+    var r = try c.query("select 42");
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "42");
+}
+
+fn stream_all(c: *Conn) !void {
+    var s = try c.stream_params("with recursive g(n) as (select 1 union all select n + 1 from g where n < ?) select n, concat('r', n) from g", &.{"1000"});
+    defer s.deinit();
+    var n: i64 = 0;
+    var sum: i64 = 0;
+    while (try s.next()) {
+        n += 1;
+        sum += try s.column(i64, 0);
+        if (n == 1000) try #expect((try s.column([]const u8, 1)) == "r1000");
+    }
+    try #expect(n == 1000 and sum == 500500);
+}
+
+// 只读三行就不要了：deinit 把剩下的读掉
+fn stream_partly(c: *Conn) !void {
+    var s = try c.stream_params("with recursive g(n) as (select 1 union all select n + 1 from g where n < 500) select n from g", &.{});
+    defer s.deinit();
+    for _ in [0..3) { _ = try s.next(); }
+}
