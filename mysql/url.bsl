@@ -8,6 +8,7 @@
   ssl-mode=disabled | required | verify_ca | verify_identity   （不分大小写；后三个都走 TLS、都验证书：host 取连接串的主机，
                                                                 用系统根证书——不做“只加密不验证”）
   statement_cache=N                                            （语句缓存条数，0 关掉；默认 64）
+  statement_timeout=毫秒                                       （SELECT 最多跑多久，超时报 3024；0 是不限）
 不认识的参数是 error.unknown_parameter（写错了不要悄悄不生效）。parse 的字符串从 a 分配（用 arena）。
 *//
 
@@ -44,6 +45,8 @@ pub fn parse(a: mem.Allocator, text: []const u8) !Target {
             }
         } else if (p.key == "statement_cache") {
             opts.statement_cache = try db.parse_count(val);
+        } else if (p.key == "statement_timeout") {
+            opts.statement_timeout_ms = try db.parse_count(val);
         } else {
             return error.unknown_parameter;
         }
@@ -64,7 +67,8 @@ test "连接串：各段、百分号编码的密码、默认端口和主机、ss
     var arena = mem.Arena.init(testing.allocator());
     defer arena.deinit();
     const a = arena.allocator();
-    const t = try parse(a, "mysql://ann:p%40ss@db.internal:3307/app?ssl-mode=REQUIRED&statement_cache=8");
+    const t = try parse(a, "mysql://ann:p%40ss@db.internal:3307/app?ssl-mode=REQUIRED&statement_cache=8&statement_timeout=1500");
+    try #expect(t.options.statement_timeout_ms == 1500);
     try #expect(t.host == "db.internal" and t.port == 3307 and t.options.user == "ann" and t.options.password == "p@ss");
     try #expect(t.options.database == "app" and t.options.tls != null and t.options.statement_cache == 8);
     const d = try parse(a, "mysql://root@/");

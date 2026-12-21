@@ -74,7 +74,8 @@ pub const Writer = struct {
     // ---- 前端消息
 
     /// StartupMessage：协议 3.0，后面是 名字\0值\0 …\0
-    pub fn startup(self: *Writer, user: []const u8, database: []const u8) void {
+    /// extra：另外的运行时参数（名字、值），如 statement_timeout、application_name——服务器当这个会话的 SET 用
+    pub fn startup(self: *Writer, user: []const u8, database: []const u8, extra: []const [2][]const u8) void {
         const at = self.begin(0);
         self.int32(196608); // 3.0
         self.cstr("user");
@@ -85,6 +86,10 @@ pub const Writer = struct {
         }
         self.cstr("client_encoding");
         self.cstr("UTF8");
+        for kv in extra {
+            self.cstr(kv[0]);
+            self.cstr(kv[1]);
+        }
         self.int8(0);
         self.end(at);
     }
@@ -306,7 +311,7 @@ pub fn error_field(body: []const u8, code: u8) ?[]const u8 {
 test "Startup 的字节" {
     var w = Writer.init(testing.allocator());
     defer w.deinit();
-    w.startup("ada", "db");
+    w.startup("ada", "db", &.{});
     const b = w.bytes();
     try #expect(be32(b[0..4]) as usize == b.len);
     try #expect(be32(b[4..8]) == 196608);

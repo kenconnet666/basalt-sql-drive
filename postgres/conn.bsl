@@ -32,6 +32,8 @@ pub const Options = struct {
     database: []const u8 = "",
     tls: ?TlsOptions = null,
     statement_cache: u32 = 64, // 带参数的查询缓存多少条命名的预备语句（同样的 SQL 文本只 Parse 一次）；0 是不缓存（每次用未命名的）
+    statement_timeout_ms: u32 = 0, // 一条语句最多跑多久（服务器的 statement_timeout，超时报 SQLSTATE 57014）；0 是不限
+    application_name: []const u8 = "", // 服务器的 pg_stat_activity 里看到的名字
 };
 
 // 缓存里的一条预备语句：SQL 文本是键，服务器里的名字是 s0、s1 …（每次新建都换新名字，旧的 Close 了再用不会撞）
@@ -166,7 +168,18 @@ pub const Conn = struct {
         var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         if (opts.tls) |t| try c.upgrade_tls(t);
-        c.w.startup(opts.user, opts.database);
+        var extra: [2][2][]const u8 = undefined;
+        var n: usize = 0;
+        var timeout_buf: [16]u8 = undefined;
+        if (opts.statement_timeout_ms > 0) {
+            extra[n] = .{ "statement_timeout", try fmt.buf_print(&timeout_buf, $"{opts.statement_timeout_ms}") };
+            n += 1;
+        }
+        if (opts.application_name.len > 0) {
+            extra[n] = .{ "application_name", opts.application_name };
+            n += 1;
+        }
+        c.w.startup(opts.user, opts.database, extra[0..n]);
         try c.flush();
         try c.authenticate(opts);
         return c;

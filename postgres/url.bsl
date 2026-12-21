@@ -7,6 +7,8 @@
 用户名、密码、库名里的 %XX 解开；端口默认 5432，主机默认 localhost。查询参数认：
   sslmode=disable | require | verify-full   （require 和 verify-full 都走 TLS：host 取连接串的主机；verify-full 用系统根证书验证书，require 也验——不做“只加密不验证”）
   statement_cache=N                         （语句缓存条数，0 关掉；默认 64）
+  statement_timeout=毫秒                    （一条语句最多跑多久，超时报 57014；0 是不限）
+  application_name=名字                     （服务器的 pg_stat_activity 里看到的名字）
 不认识的参数是 error.unknown_parameter（写错了不要悄悄不生效）。parse 的字符串从 a 分配（用 arena）。
 *//
 
@@ -52,6 +54,10 @@ pub fn parse(a: mem.Allocator, text: []const u8) !Target {
             }
         } else if (key == "statement_cache") {
             opts.statement_cache = try db.parse_count(val);
+        } else if (key == "statement_timeout") {
+            opts.statement_timeout_ms = try db.parse_count(val);
+        } else if (key == "application_name") {
+            opts.application_name = val;
         } else {
             return error.unknown_parameter;
         }
@@ -63,7 +69,8 @@ test "连接串：各段、百分号编码的密码、默认端口和主机、ss
     var arena = mem.Arena.init(testing.allocator());
     defer arena.deinit();
     const a = arena.allocator();
-    const t = try parse(a, "postgres://ann:p%40ss@db.internal:5433/app?sslmode=require&statement_cache=8");
+    const t = try parse(a, "postgres://ann:p%40ss@db.internal:5433/app?sslmode=require&statement_cache=8&statement_timeout=1500&application_name=my%20app");
+    try #expect(t.options.statement_timeout_ms == 1500 and t.options.application_name == "my app");
     try #expect(t.host == "db.internal" and t.port == 5433 and t.options.user == "ann" and t.options.password == "p@ss");
     try #expect(t.options.database == "app" and t.options.tls != null and t.options.statement_cache == 8);
     const d = try parse(a, "postgresql://root@/");

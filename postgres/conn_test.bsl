@@ -205,3 +205,22 @@ test "取消：别的线程拿 cancel_token 发 CancelRequest，正在跑的查�
     var r = try c.query("select 1"); // 连接还能用
     r.deinit();
 }
+
+test "语句超时：statement_timeout_ms 进启动消息，超时的语句报 57014，application_name 服务器看得到" {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_timeout_ms = 200, .application_name = "basalt-test" }) catch return;
+    defer c.close();
+    var s = try c.query("show statement_timeout");
+    defer s.deinit();
+    try #expect(s.get(0, 0).! == "200ms");
+    var n = try c.query("select current_setting('application_name')");
+    defer n.deinit();
+    try #expect(n.get(0, 0).! == "basalt-test");
+    const started = time.Instant.now();
+    var r = c.query("select pg_sleep(5)") catch {
+        try #expect(c.last_code[0] == '5' and c.last_code[1] == '7' and c.last_code[4] == '4'); // 57014
+        try #expect(started.elapsed().ms() < 3000);
+        return;
+    };
+    r.deinit();
+    try #expect(false); // 应该超时
+}

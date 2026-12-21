@@ -243,3 +243,20 @@ test "取消：别的线程拿 cancel_token 发 KILL QUERY，SLEEP 提前返回 
     var r = try c.query("select 1"); // 连接还能用
     r.deinit();
 }
+
+test "语句超时：statement_timeout_ms 设会话的 max_execution_time，超时的 SELECT 报 3024" {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_timeout_ms = 200 }) catch return;
+    defer c.close();
+    var s = try c.query("select @@session.max_execution_time");
+    defer s.deinit();
+    try #expect(s.get(0, 0).! == "200");
+    const started = time.Instant.now();
+    var r = c.query("select sleep(5) from dual where 1 = 1") catch {
+        try #expect(c.last_code == 3024);
+        try #expect(started.elapsed().ms() < 3000);
+        return;
+    };
+    defer r.deinit();
+    // 有的版本里被打断的 SLEEP 不报错、返回 1：也算提前结束
+    try #expect(started.elapsed().ms() < 3000 and r.get(0, 0).![0] == '1');
+}

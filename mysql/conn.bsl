@@ -34,6 +34,7 @@ pub const Options = struct {
     database: []const u8 = "",
     tls: ?TlsOptions = null,
     statement_cache: u32 = 64, // 带参数的查询缓存多少条预备语句（同样的 SQL 文本只 PREPARE 一次）；0 是不缓存（每次 PREPARE、用完 CLOSE）
+    statement_timeout_ms: u32 = 0, // SELECT 最多跑多久（会话的 max_execution_time，超时报 3024；MySQL 只管只读的 SELECT）；0 是不限
 };
 
 // 缓存里的一条预备语句：SQL 文本是键，id 是服务器给的语句号
@@ -159,6 +160,12 @@ pub const Conn = struct {
         var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         try c.handshake(opts);
+        if (opts.statement_timeout_ms > 0) {
+            const text = fmt.alloc_print(a, $"SET SESSION max_execution_time = {opts.statement_timeout_ms}");
+            defer mem.free(a, text);
+            var r = try c.query(text);
+            r.deinit();
+        }
         c.login = .{ .user = mem.dupe(a, u8, opts.user), .password = mem.dupe(a, u8, opts.password), .database = mem.dupe(a, u8, opts.database), .statement_cache = 0 };
         if (opts.tls) |t| c.login.tls = .{ .host = mem.dupe(a, u8, t.host), .roots = t.roots };
         c.owns_login = true;
