@@ -22,6 +22,7 @@ pub const Value = union(enum) {
     date: time.Date, // 日期、日期时间、UUID：驱动按自己的写法绑（SQLite 是 ISO 文本，PG / MySQL 走文本协议）
     datetime: time.DateTime,
     uuid: bytes.Uuid,
+    dec: d128, // 十进制（d64 / d128）：驱动按文本送（PG numeric、MySQL DECIMAL 精确；SQLite 存成文本）
     many: Many, // 一串值（ORM 的查询里 x in 切片）：渲染 SQL 时展开成几个占位符，驱动不收它
 };
 
@@ -57,6 +58,7 @@ pub fn value_of(v: $T) Value {
     if (k == .float) return .{ .float = v as f64 };
     if (k == .bool) return .{ .boolean = v };
     if (k == .enum_) return .{ .text = #tag_name(v) }; // 枚举存成成员的名字（文本）：读得懂，成员换了次序也不乱
+    if (comptime is_decimal(T)) return .{ .dec = v as d128 };
     if (T == time.Date) return .{ .date = v };
     if (T == time.DateTime) return .{ .datetime = v };
     if (T == bytes.Uuid) return .{ .uuid = v };
@@ -65,6 +67,11 @@ pub fn value_of(v: $T) Value {
         return .{ .many = .{ .ptr = v.ptr as *const anyopaque, .len = v.len, .at = ManyOf(E).at } };
     }
     return .{ .text = v };
+}
+
+/// T 是不是十进制（d64 … d512；#type_kind 没有单独的一类）
+pub fn is_decimal(T: type) bool {
+    return T == d64 or T == d128 or T == d256 or T == d512;
 }
 
 /// 文本协议怎么写布尔（PostgreSQL 是 t / f，MySQL 是 1 / 0）
@@ -83,6 +90,7 @@ pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]cons
             .date => |x| fmt.alloc_print(a, $"{x}"),
             .datetime => |x| fmt.alloc_print(a, $"{x}"),
             .uuid => |x| fmt.alloc_print(a, $"{x}"),
+            .dec => |x| fmt.alloc_print(a, $"{x}"),
             .many => #panic("sql: a list value only goes into IN (…); the ORM expands it"),
         };
     }

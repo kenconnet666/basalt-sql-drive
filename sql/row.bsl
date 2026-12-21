@@ -14,6 +14,8 @@
     var row = try sql.decode(Row, &stmt);
 *//
 
+import std.core.decimal;
+import .value.{is_decimal};
 import std.core.fmt;
 import std.core.mem;
 import std.core.time;
@@ -159,6 +161,8 @@ pub fn parse_text(T: type, cell: ?[]const u8) !T {
         return fmt.parse_int(T, s, 10) catch |e| return if (e == error.overflow) error.out_of_range else error.bad_value;
     } else if (#type_kind(T) == .float) {
         return fmt.parse_float(T, s) catch return error.bad_value;
+    } else if (comptime is_decimal(T)) {
+        return decimal.parse(T, s) ?? return error.bad_value; // PG numeric、MySQL DECIMAL 的文本：精确
     } else if (#has_method(T, "parse")) {
         return T.parse(s) catch return error.bad_value; // Date、DateTime、Uuid 这类：文本有标准写法
     } else {

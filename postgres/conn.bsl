@@ -715,8 +715,8 @@ pub const Conn = struct {
             return mem.dupe(self.a, u8, if (v) "t" else "f");
         } else if (#type_kind(T) == .int or #type_kind(T) == .float) {
             return fmt.alloc_print(self.a, $"{v}");
-        } else if (#has_method(T, "parse")) {
-            return fmt.alloc_print(self.a, $"{v}"); // Date / DateTime / Uuid：ISO 文本
+        } else if ((comptime db.is_decimal(T)) or #has_method(T, "parse")) {
+            return fmt.alloc_print(self.a, $"{v}"); // 十进制、Date / DateTime / Uuid：文本
         } else {
             return mem.dupe(self.a, u8, v);
         }

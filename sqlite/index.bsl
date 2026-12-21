@@ -22,6 +22,7 @@ import std.core.c as cstr;
 import std.core.mem;
 import std.core.fmt;
 import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
+import std.core.decimal;
 
 pub import .tx.{Tx, Mode};
 pub import .tx.begin as begin_tx;
@@ -93,6 +94,7 @@ fn bind_values(st: *Stmt, args: []const db.Value) !void {
             .date => |x| try st.bind(at, x),
             .datetime => |x| try st.bind(at, x),
             .uuid => |x| try st.bind(at, x),
+            .dec => |x| try st.bind(at, x),
             .many => return error.list_value, // 一串值只在 IN 里，ORM 渲染时展开了
         }
     }
@@ -306,6 +308,11 @@ pub const Stmt = struct {
             rc = c.bind_int64(self.handle, i, v as i64);
         } else if (#type_kind(T) == .float) {
             rc = c.bind_double(self.handle, i, v as f64);
+        } else if (comptime db.is_decimal(T)) {
+            // 十进制：写成文本（SQLite 没有十进制；存成 REAL 会丢精度）
+            var buf: [160]u8 = undefined;
+            const text = fmt.buf_print(&buf, $"{v}") catch return error.bind_failed;
+            rc = bind_copy(self.handle, i, text);
         } else if (#has_method(T, "parse")) {
             // Date / DateTime / Uuid：写成 ISO 文本（SQLite 没有这些类型，文本排序就是时间顺序）
             var buf: [64]u8 = undefined;
@@ -375,6 +382,18 @@ pub const Stmt = struct {
         } else if (#type_kind(T) == .float) {
             if (kind != c.FLOAT and kind != c.INTEGER) return error.type_mismatch;
             return c.column_double(self.handle, i) as T;
+        } else if (comptime db.is_decimal(T)) {
+            // 十进制：存的是文本（精确）；整数也认；REAL（别的程序写的、算出来的）按它的最短写法转，可能已经不精确
+            if (kind == c.INTEGER) return c.column_int64(self.handle, i) as T;
+            if (kind == c.FLOAT) {
+                var buf: [64]u8 = undefined;
+                const s = fmt.buf_print(&buf, $"{c.column_double(self.handle, i)}") catch return error.bad_value;
+                return decimal.parse(T, s) ?? return error.bad_value;
+            }
+            if (kind != c.TEXT) return error.type_mismatch;
+            const n: usize = c.column_bytes(self.handle, i) as usize;
+            const t = c.column_text(self.handle, i) ?? return error.bad_value;
+            return decimal.parse(T, (t as [*]const u8)[0..n]) ?? return error.bad_value;
         } else if (#has_method(T, "parse")) {
             // Date / DateTime / Uuid 这类：文本（ISO 写法），按它的 parse 解
             if (kind != c.TEXT) return error.type_mismatch;
