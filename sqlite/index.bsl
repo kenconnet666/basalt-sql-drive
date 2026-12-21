@@ -230,6 +230,11 @@ pub const Db = struct {
         return .{ .affected = self.changes() as u64, .last_insert_id = self.last_insert_rowid() };
     }
 
+    /// 统一契约：控制语句（BEGIN、SAVEPOINT……）；SQLite 没有两种协议，同 execute
+    pub fn command(self: *Db, text: []const u8) !void {
+        _ = try self.execute(text, &.{});
+    }
+
     /// 统一契约：有结果行的语句，给游标（用完 deinit 把语句还给缓存）
     pub fn cursor(self: *Db, text: []const u8, args: []const db.Value) !Cursor {
         var l = try self.lease(text);

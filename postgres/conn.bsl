@@ -598,6 +598,12 @@ pub const Conn = struct {
         return .{ .affected = res.affected_rows() };
     }
 
+    /// 统一契约：控制语句（BEGIN、SAVEPOINT、SET……）走文本协议
+    pub fn command(self: *Conn, text: []const u8) !void {
+        var r = try self.query(text);
+        r.deinit();
+    }
+
     /// 统一契约：有结果行的语句，给游标（流式：一行一行从连接上读）
     pub fn cursor(self: *Conn, text: []const u8, args: []const db.Value) !Cursor {
         var arena = mem.Arena.init(self.a);

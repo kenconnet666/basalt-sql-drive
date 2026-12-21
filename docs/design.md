@@ -30,7 +30,7 @@ basalt-sql-drive/
 只往下依赖：`sql` 不依赖任何数据库；三个驱动依赖 `sql`；basalt-query 的 `query` 依赖 `sql`（照契约写泛型执行 `query.Adapter`），它的适配包再依赖具体的驱动。
 
 **统一抽象和具体使用的分别**（自己定的，照 Go 的 `database/sql/driver` 和 sqlx 的分层）：
-- **契约**是 `sql.Conn` 接口（按结构满足，不写 impl）：`execute(text, args) !Exec`、`cursor(text, args) !Rows`、`ping()`、`close()`，关联常量 `Rows`（游标类型）和 `returning`
+- **契约**是 `sql.Conn` 接口（按结构满足，不写 impl）：`execute(text, args) !Exec`、`cursor(text, args) !Rows`、`command(text)`（BEGIN、SAVEPOINT 这类控制语句走文本协议：MySQL 的预处理协议不认它们；basalt-query 的事务经它发）、`ping()`、`close()`，关联常量 `Rows`（游标类型）和 `returning`
   （插入后拿主键写不写 `RETURNING`）；游标要 `next()`、`deinit()` 和 `column(T, i)`（泛型方法写不进接口，`decode` 按名字找）。参数是 `sql.Value`，SQL 的占位符照各家写法；
 - **跟数据库无关的代码**（basalt-query 的 ORM、迁移、连接池、应用里的通用代码）照契约写泛型（`where C: sql.Conn`），编译期按具体的驱动展开、没有间接调用；
 - **只用一个数据库时**直接用驱动自己完整的 API（预备语句、事务的选项、TLS、文本结果、SQLite 的打开选项……），契约只是它们上面很薄的一层；
