@@ -120,6 +120,22 @@ pub const Cursor = struct {
 
 const bool_text = db.BoolText{ .yes = "t", .no = "f" };
 
+/// Conn.cancel_token 给的：发一次取消请求（不读回复，服务器发完就关）
+pub const CancelToken = struct {
+    addr: io.Address,
+    pid: u32,
+    secret: u32,
+
+    pub fn cancel(self: CancelToken, a: mem.Allocator, stream_io: io.Io) !void {
+        const sock = try io.TcpStream.connect(stream_io, self.addr);
+        defer sock.close(stream_io);
+        var w = Writer.init(a);
+        defer w.deinit();
+        w.cancel_request(self.pid, self.secret);
+        try sock.write_all(stream_io, w.bytes());
+    }
+};
+
 pub const Conn = struct {
     // 统一契约（sql.Conn）：结果游标的类型；新行的主键用 INSERT … RETURNING 拿（PostgreSQL 没有 last_insert_id）
     pub const Rows = Cursor;
@@ -133,7 +149,8 @@ pub const Conn = struct {
     secure: ?*tls.Conn = null,
     w: Writer,
     rbuf: List(u8), // 已收到还没切成消息的字节
-    pid: u32 = 0,
+    addr: io.Address, // 连的是哪（取消请求另开一条连接发到这里）
+    pid: u32 = 0, // BackendKeyData：取消请求要带的后端进程号和密钥
     secret: u32 = 0,
     // 最近一条 ErrorResponse 的 SQLSTATE 和说明（出错时看）
     last_code: [5]u8 = undefined,
@@ -146,7 +163,7 @@ pub const Conn = struct {
 
     pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
         const sock = try io.TcpStream.connect(stream_io, addr);
-        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .cache_max = opts.statement_cache as usize };
+        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         if (opts.tls) |t| try c.upgrade_tls(t);
         c.w.startup(opts.user, opts.database);
@@ -180,6 +197,12 @@ pub const Conn = struct {
             return e;
         };
         self.secure = secure;
+    }
+
+    /// 取消这个连接上正在跑的查询用的令牌：值拷贝，可以交给别的线程（超时的看门狗、用户点“停止”）。
+    /// 照协议另开一条连接发 CancelRequest；服务器尽力而为——被取消的查询报 SQLSTATE 57014（query_canceled），没在跑查询时什么都不发生
+    pub fn cancel_token(self: *const Conn) CancelToken {
+        return .{ .addr = self.addr, .pid = self.pid, .secret = self.secret };
     }
 
     pub fn close(self: *Conn) void {

@@ -3,7 +3,7 @@ basalt-postgres：纯 basalt 实现的 PostgreSQL 线协议 v3，不用 libpq。
 已做：StartupMessage、认证（明文、SCRAM-SHA-256）、简单查询、扩展查询协议的带参数查询（文本参数）、结果按位置解码成结构体（sql.decode）。
 md5 认证做了（PostgreSQL 18 起已弃用，但老库和托管库还在用；std.crypto 里的 Md5 只给它用）。
 TLS：`Options.tls = .{ .host = …, .roots = … }`（SSLRequest 后用 std.tls 握手；不给 roots 用系统根证书，自签的服务器装进 RootStore 传 roots）。
-语句缓存做了（命名的预备语句，`Options.statement_cache` 默认 64 条，0 是关掉）。连接串：`connect_url(a, io, "postgres://u:p@host/db?sslmode=require")`（url.bsl）。还没做：二进制结果、数组参数、CancelRequest、COPY、LISTEN / NOTIFY。
+语句缓存做了（命名的预备语句，`Options.statement_cache` 默认 64 条，0 是关掉）。连接串：`connect_url(a, io, "postgres://u:p@host/db?sslmode=require")`（url.bsl）。取消：`conn.cancel_token()` 交给别的线程，`token.cancel(a, io)` 另开连接发 CancelRequest。还没做：二进制结果、数组参数、COPY、LISTEN / NOTIFY。
 
     var conn = try postgres.Conn.connect(a, io.blocking(), io.Address.localhost(5432), .{ .user = "u", .password = "p", .database = "d" });
     var r = try conn.query_args("select name from users where id = $1", .{id});

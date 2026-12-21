@@ -3,6 +3,8 @@ import std.core.testing;
 import std.io;
 import std.tls;
 import sql as db;
+import std.core.time;
+import std.thread;
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -171,4 +173,35 @@ test "语句缓存：statement_cache = 0 不缓存" {
         try #expect((try one(&c, "select $1::int8 + 1", i)) == i + 1);
     }
     try #expect(c.cache.items.len == 0);
+}
+
+const Sleeper = struct {
+    conn: *Conn,
+    failed_with: [5]u8 = .{ '0', '0', '0', '0', '0' },
+    finished: bool = false,
+};
+
+fn run_sleep(s: *Sleeper) void {
+    var r = s.conn.query("select pg_sleep(10)") catch {
+        s.failed_with = s.conn.last_code;
+        s.finished = true;
+        return;
+    };
+    r.deinit();
+    s.finished = true;
+}
+
+test "取消：别的线程拿 cancel_token 发 CancelRequest，正在跑的查询报 57014" {
+    var c = open() ?? return;
+    defer c.close();
+    var s = Sleeper{ .conn = &c };
+    const started = time.Instant.now();
+    var t = try thread.spawn(testing.allocator(), .{}, run_sleep, .{&s});
+    thread.sleep(time.Duration.from_ms(300)); // 让查询先发出去
+    try c.cancel_token().cancel(testing.allocator(), io.blocking());
+    t.join();
+    try #expect(s.finished and s.failed_with[0] == '5' and s.failed_with[1] == '7' and s.failed_with[4] == '4'); // 57014
+    try #expect(started.elapsed().ms() < 5000); // 没等满 10 秒
+    var r = try c.query("select 1"); // 连接还能用
+    r.deinit();
 }
