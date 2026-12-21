@@ -1,0 +1,448 @@
+//*
+PostgreSQL 连接：TCP（std.io.net，阻塞或事件的 Io 都行）、启动、认证（明文、SCRAM-SHA-256；md5）、简单查询。
+参考：协议文档、rust-postgres 的 tokio-postgres/connect_raw.rs、pgx 的 pgconn。
+
+    var c = try Conn.connect(a, io, io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" });
+    defer c.close();
+    var r = try c.query("select 1, 'x'");      // 简单查询：结果是文本
+    defer r.deinit();
+*//
+
+import std.core.collections.{List};
+import std.core.mem;
+import std.io;
+import std.tls;
+import std.db;
+import std.core.fmt;
+import std.crypto.{random_bytes, Md5};
+import std.core.base64;
+import .protocol.{Writer, Reader, Message, frame, error_field};
+import .scram.{Scram};
+
+/// TLS：连上先发 SSLRequest，服务器同意就握手（服务器不支持是 error.tls_unsupported）。
+/// host 是证书上的主机名（SNI 和主机名校验）；roots 不给就用系统的根证书，自签的服务器给一个装了它证书的 RootStore.roots()
+pub const TlsOptions = struct {
+    host: []const u8,
+    roots: ?*const tls.x509.Roots = null,
+};
+
+pub const Options = struct {
+    user: []const u8,
+    password: []const u8 = "",
+    database: []const u8 = "",
+    tls: ?TlsOptions = null,
+    statement_cache: u32 = 64, // 带参数的查询缓存多少条命名的预备语句（同样的 SQL 文本只 Parse 一次）；0 是不缓存（每次用未命名的）
+};
+
+// 缓存里的一条预备语句：SQL 文本是键，服务器里的名字是 s0、s1 …（每次新建都换新名字，旧的 Close 了再用不会撞）
+const Cached = struct { sql: []u8, name: []u8, used: u64 };
+
+/// 简单查询的结果：全是文本；cells[行 * ncols + 列]，NULL 是 null
+pub const Result = struct {
+    a: mem.Allocator,
+    ncols: usize = 0,
+    names: List([]const u8),
+    cells: List(?[]const u8),
+    tag: []const u8 = "", // CommandComplete 的命令标签，如 "SELECT 1"
+
+    pub fn deinit(self: *Result) void {
+        for n in self.names.items { mem.free(self.a, n); }
+        for c in self.cells.items { if (c) |v| mem.free(self.a, v); }
+        if (self.tag.len != 0) mem.free(self.a, self.tag);
+        self.names.deinit();
+        self.cells.deinit();
+    }
+
+    pub fn rows(self: *const Result) usize {
+        return if (self.ncols == 0) 0 else self.cells.items.len / self.ncols;
+    }
+
+    pub fn get(self: *const Result, row: usize, col: usize) ?[]const u8 {
+        return self.cells.items[row * self.ncols + col];
+    }
+
+    /// 第 row 行按位置解码成 Row（std.db.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
+    pub fn decode(self: *const Result, Row: type, row: usize) !Row {
+        const ref = RowRef{ .res = self, .row = row };
+        return db.decode(Row, &ref);
+    }
+
+    /// 同 decode，再把紧接着的一列读成 Key（嵌套投影：主查询多选的父键、子查询多选的外键）
+    pub fn decode_keyed(self: *const Result, Row: type, Key: type, row: usize) !db.Keyed(Row, Key) {
+        const ref = RowRef{ .res = self, .row = row };
+        return db.decode_keyed(Row, Key, &ref);
+    }
+};
+
+const RowRef = struct {
+    res: *const Result,
+    row: usize,
+
+    pub fn column(self: *const RowRef, T: type, i: i32) !T {
+        return db.parse_text(T, self.res.get(self.row, i as usize));
+    }
+};
+
+pub const Conn = struct {
+    a: mem.Allocator,
+    io: io.Io,
+    sock: io.TcpStream,
+    // TLS 升级以后：套接字外面的字节流和 TLS 连接（放在堆上：Conn 是按值传的，TLS 连接里存着字节流的指针）
+    net: ?*io.Stream(io.TcpStream) = null,
+    secure: ?*tls.Conn = null,
+    w: Writer,
+    rbuf: List(u8), // 已收到还没切成消息的字节
+    pid: u32 = 0,
+    secret: u32 = 0,
+    // 最近一条 ErrorResponse 的 SQLSTATE 和说明（出错时看）
+    last_code: [5]u8 = undefined,
+    last_message: List(u8),
+    cache: List(Cached),
+    cache_max: usize = 0,
+    cache_clock: u64 = 0,
+    cache_seq: u64 = 0,
+    to_close: List([]u8), // 缓存里淘汰的、出错的语句名：下一条带参数的查询顺带发 Close
+
+    pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
+        const sock = try io.TcpStream.connect(stream_io, addr);
+        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .cache_max = opts.statement_cache as usize };
+        errdefer c.close();
+        if (opts.tls) |t| try c.upgrade_tls(t);
+        c.w.startup(opts.user, opts.database);
+        try c.flush();
+        try c.authenticate(opts);
+        return c;
+    }
+
+    // SSLRequest（8 字节：长度 8、代码 80877103）→ 服务器回一个字节：S 同意、N 不支持；同意就在套接字外面握手
+    fn upgrade_tls(self: *Conn, t: TlsOptions) !void {
+        const request = [_]u8{ 0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f };
+        try self.sock.write_all(self.io, &request);
+        var answer: [1]u8 = undefined;
+        const n = try self.sock.read(self.io, &answer);
+        if (n != 1 or answer[0] != 'S') return error.tls_unsupported;
+        const net = mem.create(self.a, io.Stream(io.TcpStream));
+        net.* = io.stream(self.sock, self.io);
+        self.net = net;
+        // 系统的根证书只在握手时要：握完就放
+        var store = tls.RootStore.init(self.a);
+        defer store.deinit();
+        var sys_roots: tls.x509.Roots = undefined;
+        if (t.roots == null) {
+            store = try tls.RootStore.system(self.a);
+            sys_roots = store.roots();
+        }
+        const roots = t.roots ?? &sys_roots;
+        const secure = mem.create(self.a, tls.Conn);
+        secure.* = tls.Conn.connect(self.a, net.reader(), net.writer(), .{ .host = t.host, .roots }) catch |e| {
+            mem.destroy(self.a, secure);
+            return e;
+        };
+        self.secure = secure;
+    }
+
+    pub fn close(self: *Conn) void {
+        self.w.clear();
+        self.w.terminate();
+        self.flush() catch {};
+        if (self.secure) |t| {
+            t.close();
+            t.deinit();
+            mem.destroy(self.a, t);
+        }
+        if (self.net) |n| mem.destroy(self.a, n);
+        self.sock.close(self.io);
+        self.w.deinit();
+        self.rbuf.deinit();
+        self.last_message.deinit();
+        for e in self.cache.items {
+            mem.free(self.a, e.sql);
+            mem.free(self.a, e.name);
+        }
+        self.cache.deinit();
+        for n in self.to_close.items { mem.free(self.a, n); }
+        self.to_close.deinit();
+    }
+
+    fn flush(self: *Conn) !void {
+        if (self.secure) |t| {
+            try t.writer().write(self.w.bytes());
+        } else {
+            try self.sock.write_all(self.io, self.w.bytes());
+        }
+        self.w.clear();
+    }
+
+    /// 读一条完整的消息（内容在下一次读之前有效）
+    fn read_message(self: *Conn) !Message {
+        // 上一条用掉的字节先去掉
+        if (self.consumed != 0) {
+            const rest = self.rbuf.items.len - self.consumed;
+            for i in [0..rest) { self.rbuf.items[i] = self.rbuf.items[self.consumed + i]; }
+            self.rbuf.items = self.rbuf.items[0..rest];
+            self.consumed = 0;
+        }
+        while (true) {
+            var used: usize = 0;
+            if (frame(self.rbuf.items, &used)) |m| {
+                self.consumed = used;
+                return m;
+            }
+            var tmp: [8192]u8 = undefined;
+            const n = if (self.secure) |t| try t.reader().read(&tmp) else try self.sock.read(self.io, &tmp);
+            if (n == 0) return error.connection_closed;
+            self.rbuf.append_slice(tmp[0..n]);
+        }
+    }
+    consumed: usize = 0,
+
+    fn remember_error(self: *Conn, body: []const u8) void {
+        if (error_field(body, 'C')) |code| {
+            for i in [0..5) { self.last_code[i] = if (i < code.len) code[i] else '0'; }
+        }
+        self.last_message.items = self.last_message.items[0..0];
+        if (error_field(body, 'M')) |m| self.last_message.append_slice(m);
+    }
+
+    fn hex_lower(out: []u8, d: []const u8) void {
+        const digits = "0123456789abcdef";
+        for b, i in d, [0..) {
+            out[2 * i] = digits[b >> 4];
+            out[2 * i + 1] = digits[b & 15];
+        }
+    }
+
+    fn authenticate(self: *Conn, opts: Options) !void {
+        var scram: ?Scram = null;
+        defer if (scram) |*s| s.deinit();
+        while (true) {
+            const m = try self.read_message();
+            switch (m.kind) {
+                'R' => {
+                    var r = Reader{ .b = m.body };
+                    const kind = try r.int32();
+                    if (kind == 0) { // AuthenticationOk：后面是参数、后端密钥、ReadyForQuery
+                        try self.startup_tail();
+                        return;
+                    } else if (kind == 5) { // md5：口令是 "md5" + hex(md5(hex(md5(密码 + 用户名)) + 盐))
+                        const salt = try r.take(4);
+                        var inner = Md5.init();
+                        inner.update(opts.password);
+                        inner.update(opts.user);
+                        var hex1: [32]u8 = undefined;
+                        const d1 = inner.final();
+                        hex_lower(&hex1, &d1);
+                        var outer = Md5.init();
+                        outer.update(&hex1);
+                        outer.update(salt);
+                        var msg: [35]u8 = undefined;
+                        msg[0] = 'm';
+                        msg[1] = 'd';
+                        msg[2] = '5';
+                        const d2 = outer.final();
+                        hex_lower(msg[3..35], &d2);
+                        self.w.password(&msg);
+                        try self.flush();
+                    } else if (kind == 3) { // 明文
+                        self.w.password(opts.password);
+                        try self.flush();
+                    } else if (kind == 10) { // SASL：服务器列出机制，找 SCRAM-SHA-256
+                        var found = false;
+                        while (true) {
+                            const mech = try r.cstr();
+                            if (mech.len == 0) break;
+                            if (mech == "SCRAM-SHA-256") found = true;
+                        }
+                        if (!found) return error.unsupported_auth;
+                        var raw: [18]u8 = undefined;
+                        random_bytes(&raw);
+                        var nonce: [24]u8 = undefined;
+                        const enc = base64.encode(&nonce, &raw); // 可打印、不含逗号
+                        scram = Scram.init(self.a, enc);
+                        self.w.sasl_initial("SCRAM-SHA-256", scram.!.first());
+                        try self.flush();
+                    } else if (kind == 11) { // SASLContinue
+                        var s = &scram.!;
+                        try s.server_first(r.rest());
+                        self.w.sasl_response(s.final(opts.password));
+                        try self.flush();
+                    } else if (kind == 12) { // SASLFinal：校验服务器的签名
+                        try scram.!.verify(r.rest());
+                    } else {
+                        return error.unsupported_auth;
+                    }
+                },
+                'E' => {
+                    self.remember_error(m.body);
+                    return error.server_error;
+                },
+                else => {},
+            }
+        }
+    }
+
+    // AuthenticationOk 之后：S（参数）、K（后端密钥）、直到 Z（ReadyForQuery）
+    fn startup_tail(self: *Conn) !void {
+        while (true) {
+            const m = try self.read_message();
+            if (m.kind == 'K') {
+                var r = Reader{ .b = m.body };
+                self.pid = try r.int32();
+                self.secret = try r.int32();
+            } else if (m.kind == 'Z') {
+                return;
+            } else if (m.kind == 'E') {
+                self.remember_error(m.body);
+                return error.server_error;
+            }
+        }
+    }
+
+    /// 简单查询（文本结果）；多条语句只收最后一条的结果
+    /// 连接还活着没有：发一条空的简单查询（服务器回 EmptyQueryResponse、ReadyForQuery；PG 没有专门的 ping 消息，pgx 也这么做）。
+    /// 池在借出前、空闲久了以后用它查；断了的是读写的错误
+    pub fn ping(self: *Conn) !void {
+        var r = try self.query("");
+        r.deinit();
+    }
+
+    pub fn query(self: *Conn, sql: []const u8) !Result {
+        self.w.query(sql);
+        try self.flush();
+        return self.collect();
+    }
+
+    /// 扩展查询协议、带参数（$1、$2…）：参数和结果都按文本传（text 格式，服务器按列类型转）；
+    /// params 里 null 是 NULL。一条 Parse / Bind / Describe / Execute / Sync 流水线一次发出去。
+    pub fn query_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Result {
+        // 语句缓存：命中就只发 Bind（不再 Parse）；没命中先 Parse 成一个新名字的预备语句并记下
+        var name: []const u8 = "";
+        var cached: ?usize = null;
+        var parsed = false;
+        for n in self.to_close.items {
+            self.w.close('S', n);
+            mem.free(self.a, n);
+        }
+        self.to_close.clear();
+        if (self.cache_max > 0) {
+            self.cache_clock += 1;
+            for e, i in self.cache.items, [0..) {
+                if (e.sql == sql) {
+                    cached = i;
+                    break;
+                }
+            }
+            if (cached == null) {
+                if (self.cache.items.len >= self.cache_max) self.evict();
+                self.cache_seq += 1;
+                self.cache.push(.{ .sql = mem.dupe(self.a, u8, sql), .name = fmt.alloc_print(self.a, $"s{self.cache_seq}"), .used = self.cache_clock });
+                cached = self.cache.items.len - 1;
+                parsed = true;
+            }
+            const e = &self.cache.items[cached.!];
+            e.used = self.cache_clock;
+            name = e.name;
+        }
+        if (parsed or cached == null) self.w.parse(name, sql, &.{});
+        const at = self.w.bind_begin("", name, &.{0}, params.len as u16);
+        for p in params {
+            if (p) |v| self.w.param(v) else self.w.param_null();
+        }
+        self.w.bind_end(at, 0);
+        self.w.describe('P', "");
+        self.w.execute("", 0);
+        self.w.sync();
+        try self.flush();
+        const res = self.collect() catch |e| {
+            if (cached) |i| self.forget(i); // 出错的语句不再信（Parse 没成、表结构变了、服务器重启过……）：下次重新 Parse
+            return e;
+        };
+        return res;
+    }
+
+    // 淘汰最久没用的一条：名字排进 to_close，下一条查询顺带 Close
+    fn evict(self: *Conn) void {
+        var oldest: usize = 0;
+        for e, i in self.cache.items, [0..) {
+            if (e.used < self.cache.items[oldest].used) oldest = i;
+        }
+        self.forget(oldest);
+    }
+
+    fn forget(self: *Conn, i: usize) void {
+        const e = self.cache.swap_remove(i);
+        mem.free(self.a, e.sql);
+        self.to_close.push(e.name);
+    }
+
+    /// query_params 的方便写法：args 是元组，每个值按类型转成文本（整数、浮点、bool、文本 / 字节、?T）
+    pub fn query_args(self: *Conn, sql: []const u8, args: $A) !Result {
+        var texts = List(?[]const u8).init(self.a);
+        defer {
+            for t in texts.items { if (t) |v| mem.free(self.a, v); }
+            texts.deinit();
+        }
+        for f in #fields(A) {
+            texts.push(self.param_text(#field(args, f.name)));
+        }
+        return self.query_params(sql, texts.items);
+    }
+
+    // 一个参数的文本（拷一份，调用的人放）；null 是 NULL
+    fn param_text(self: *Conn, v: $T) ?[]const u8 {
+        if (#type_kind(T) == .optional) {
+            if (v) |x| return self.param_text(x);
+            return null;
+        } else if (#type_kind(T) == .bool) {
+            return mem.dupe(self.a, u8, if (v) "t" else "f");
+        } else if (#type_kind(T) == .int or #type_kind(T) == .float) {
+            return fmt.alloc_print(self.a, $"{v}");
+        } else if (#has_method(T, "parse")) {
+            return fmt.alloc_print(self.a, $"{v}"); // Date / DateTime / Uuid：ISO 文本
+        } else {
+            return mem.dupe(self.a, u8, v);
+        }
+    }
+
+    // 收一个查询的全部回复，直到 ReadyForQuery
+    fn collect(self: *Conn) !Result {
+        var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        errdefer res.deinit();
+        var failed = false;
+        while (true) {
+            const m = try self.read_message();
+            if (m.kind == 'T') { // RowDescription
+                var r = Reader{ .b = m.body };
+                const n = try r.int16();
+                res.ncols = n as usize;
+                for i in [0..n) {
+                    _ = i;
+                    const name = try r.cstr();
+                    _ = try r.take(18); // 表 oid、列号、类型 oid、长度、修饰、格式
+                    res.names.push(mem.dupe(self.a, u8, name));
+                }
+            } else if (m.kind == 'D') { // DataRow
+                var r = Reader{ .b = m.body };
+                const n = try r.int16();
+                for i in [0..n) {
+                    _ = i;
+                    if (try r.value()) |v| res.cells.push(mem.dupe(self.a, u8, v)) else res.cells.push(null);
+                }
+            } else if (m.kind == 'C') { // CommandComplete
+                var r = Reader{ .b = m.body };
+                if (res.tag.len != 0) mem.free(self.a, res.tag); // 多条语句：留最后一条的标签
+                res.tag = mem.dupe(self.a, u8, try r.cstr());
+            } else if (m.kind == 'E') {
+                self.remember_error(m.body);
+                failed = true;
+            } else if (m.kind == 'Z') {
+                if (failed) return error.server_error;
+                return res;
+            }
+        }
+    }
+
+    pub fn error_message(self: *const Conn) []const u8 {
+        return self.last_message.items;
+    }
+};

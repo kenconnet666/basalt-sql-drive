@@ -1,0 +1,5 @@
+// basalt-postgres：见 README.md
+{
+  "name": "postgres",
+  "deps": {},
+}
