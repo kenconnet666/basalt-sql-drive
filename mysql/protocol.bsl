@@ -296,6 +296,8 @@ pub fn parse_handshake(body: []const u8) !Handshake {
 }
 
 pub const client_long_password: u32 = 0x1;
+/// UPDATE 的影响行数按“对上的行”算（不是“值真变了的行”），同 PG、SQLite（MySQL 官方的 Connector/J 默认也开）
+pub const client_found_rows: u32 = 0x2;
 pub const client_protocol_41: u32 = 0x200;
 pub const client_transactions: u32 = 0x2000;
 pub const client_secure_connection: u32 = 0x8000;

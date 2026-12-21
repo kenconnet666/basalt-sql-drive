@@ -16,7 +16,7 @@ import sql as db; // 统一抽象（契约、参数值、行解码）：本包�
 import std.core.fmt;
 import std.crypto.{RsaPublicKey, encrypt_oaep, Sha1};
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
-import .protocol.{server_more_results_exists, client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
+import .protocol.{server_more_results_exists, client_found_rows, client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
 
 const client_plugin_auth_lenenc_client_data: u32 = 0x200000;
 
@@ -342,7 +342,7 @@ pub const Conn = struct {
         }
         const h = try parse_handshake(first.body);
         self.connection_id = h.connection_id;
-        var caps: u32 = client_long_password | client_protocol_41 | client_transactions | client_secure_connection | client_multi_results | client_plugin_auth | client_plugin_auth_lenenc_client_data;
+        var caps: u32 = client_long_password | client_found_rows | client_protocol_41 | client_transactions | client_secure_connection | client_multi_results | client_plugin_auth | client_plugin_auth_lenenc_client_data;
         if (opts.database.len != 0) caps |= client_connect_with_db;
         if (opts.tls != null) caps |= client_ssl;
         caps &= h.capabilities | client_connect_with_db;
