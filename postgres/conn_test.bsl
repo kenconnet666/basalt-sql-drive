@@ -265,3 +265,29 @@ fn stream_partly(c: *Conn) !void {
     defer s.deinit();
     for _ in [0..3) { _ = try s.next(); }
 }
+
+test "LISTEN / NOTIFY：查询中途到的通知先收着；wait_notification 等下一条；UNLISTEN 以后不再收" {
+    var l = open() ?? return;
+    defer l.close();
+    var s = open() ?? return;
+    defer s.close();
+    try l.listen("basalt chan");
+    try s.notify("basalt chan", "one");
+    try s.notify("basalt chan", "two");
+    var r = try l.query("select 1"); // 通知夹在这条查询的回复前后
+    r.deinit();
+    try expect_note(&l, "one");
+    try expect_note(&l, "two");
+    try #expect(l.take_notification() == null);
+    try l.unlisten("*");
+    try s.notify("basalt chan", "three");
+    var r2 = try l.query("select 1");
+    r2.deinit();
+    try #expect(l.take_notification() == null);
+}
+
+fn expect_note(c: *Conn, payload: []const u8) !void {
+    var n = try c.wait_notification();
+    defer n.deinit(c.a);
+    try #expect(n.channel == "basalt chan" and n.payload == payload and n.pid != 0);
+}

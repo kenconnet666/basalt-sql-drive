@@ -103,6 +103,18 @@ fn tag_count(tag: []const u8) u64 {
     return n;
 }
 
+/// LISTEN 收到的一条通知（字符串归它：deinit 放掉）
+pub const Notification = struct {
+    pid: u32, // 发通知的后端进程
+    channel: []u8,
+    payload: []u8,
+
+    pub fn deinit(self: *Notification, a: mem.Allocator) void {
+        mem.free(a, self.channel);
+        mem.free(a, self.payload);
+    }
+};
+
 /// 流式的结果（Conn.stream_params；也是统一契约的结果游标 sql.Rows）：next() 从连接上读下一条 DataRow，
 /// 当前行的值放在 cells 里（指着收包的缓冲，下一次 next 前有效）。读到 ReadyForQuery 是完；中途出错（ErrorResponse）
 /// 照样读到 ReadyForQuery 再报 server_error。deinit 把没读完的读掉，连接回到能发下一条的状态
@@ -202,10 +214,11 @@ pub const Conn = struct {
     cache_clock: u64 = 0,
     cache_seq: u64 = 0,
     to_close: List([]u8), // 缓存里淘汰的、出错的语句名：下一条带参数的查询顺带发 Close
+    notes: List(Notification), // LISTEN 收到的通知（NotificationResponse 什么时候都可能来：查询中途到的也先收在这里）
 
     pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
         const sock = try io.TcpStream.connect(stream_io, addr);
-        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .cache_max = opts.statement_cache as usize };
+        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .notes = List(Notification).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         if (opts.tls) |t| try c.upgrade_tls(t);
         var extra: [2][2][]const u8 = undefined;
@@ -279,6 +292,8 @@ pub const Conn = struct {
         self.cache.deinit();
         for n in self.to_close.items { mem.free(self.a, n); }
         self.to_close.deinit();
+        for *n in self.notes.items { n.deinit(self.a); }
+        self.notes.deinit();
     }
 
     fn flush(self: *Conn) !void {
@@ -294,14 +309,17 @@ pub const Conn = struct {
     fn read_message(self: *Conn) !Message {
         // 上一条用掉的字节先去掉
         if (self.consumed != 0) {
-            const rest = self.rbuf.items.len - self.consumed;
-            for i in [0..rest) { self.rbuf.items[i] = self.rbuf.items[self.consumed + i]; }
-            self.rbuf.items = self.rbuf.items[0..rest];
+            self.drop_front(self.consumed);
             self.consumed = 0;
         }
         while (true) {
             var used: usize = 0;
             if (frame(self.rbuf.items, &used)) |m| {
+                if (m.kind == 'A') { // NotificationResponse：异步来的，收进 notes、接着读（调用的人只看到它等的那些消息）
+                    try self.keep_notification(m.body);
+                    self.drop_front(used);
+                    continue;
+                }
                 self.consumed = used;
                 return m;
             }
@@ -312,6 +330,79 @@ pub const Conn = struct {
         }
     }
     consumed: usize = 0,
+
+    fn drop_front(self: *Conn, n: usize) void {
+        const rest = self.rbuf.items.len - n;
+        for i in [0..rest) { self.rbuf.items[i] = self.rbuf.items[n + i]; }
+        self.rbuf.items = self.rbuf.items[0..rest];
+    }
+
+    // NotificationResponse 的内容：发通知的后端进程号、频道、载荷（拷一份）
+    fn keep_notification(self: *Conn, body: []const u8) !void {
+        var r = Reader{ .b = body };
+        const pid = try r.int32();
+        const channel = try r.cstr();
+        const payload = try r.cstr();
+        self.notes.push(.{ .pid = pid, .channel = mem.dupe(self.a, u8, channel), .payload = mem.dupe(self.a, u8, payload) });
+    }
+
+    /// LISTEN channel：之后别的连接 NOTIFY 这个频道，通知就会送到这个连接（频道名按标识符加引号）
+    pub fn listen(self: *Conn, channel: []const u8) !void {
+        try self.channel_command("LISTEN", channel);
+    }
+
+    /// UNLISTEN channel；channel 是 "*" 时退订全部
+    pub fn unlisten(self: *Conn, channel: []const u8) !void {
+        if (channel == "*") {
+            var r = try self.query("UNLISTEN *");
+            r.deinit();
+            return;
+        }
+        try self.channel_command("UNLISTEN", channel);
+    }
+
+    fn channel_command(self: *Conn, verb: []const u8, channel: []const u8) !void {
+        var text = List(u8).init(self.a);
+        defer text.deinit();
+        text.append_slice(verb);
+        text.append_slice(" \"");
+        for ch in channel {
+            if (ch == '"') text.push('"'); // 标识符里的双引号写两个
+            text.push(ch);
+        }
+        text.push('"');
+        var r = try self.query(text.items);
+        r.deinit();
+    }
+
+    /// 给频道发一条通知（pg_notify：载荷按参数传，不用拼 SQL）；事务里的到提交时才送出
+    pub fn notify(self: *Conn, channel: []const u8, payload: []const u8) !void {
+        var r = try self.query_params("select pg_notify($1, $2)", &.{ channel, payload });
+        r.deinit();
+    }
+
+    /// 已经收到的通知里最早的一条（没有给 null，不等）；用完 n.deinit(a)
+    pub fn take_notification(self: *Conn) ?Notification {
+        if (self.notes.items.len == 0) return null;
+        return self.notes.remove(0);
+    }
+
+    /// 等下一条通知：已经收到的先给，没有就从连接上读到来一条为止（一直等；要能停就从别的线程 close 连接）。
+    /// 这期间连接上不能发别的查询；用完 n.deinit(a)
+    pub fn wait_notification(self: *Conn) !Notification {
+        while (self.notes.items.len == 0) {
+            const m = try self.read_message(); // 'A' 在 read_message 里收进 notes；空闲时别的只会是参数变了、提示
+            switch (m.kind) {
+                'S', 'N' => {},
+                'E' => {
+                    self.remember_error(m.body);
+                    return error.server_error;
+                },
+                else => return error.unexpected_message,
+            }
+        }
+        return self.notes.remove(0);
+    }
 
     fn remember_error(self: *Conn, body: []const u8) void {
         if (error_field(body, 'C')) |code| {
