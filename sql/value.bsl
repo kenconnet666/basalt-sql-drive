@@ -45,7 +45,7 @@ fn ManyOf(T: type) type {
     };
 }
 
-/// basalt 的值 → Value。`?T` 的 null 是 NULL；有 `DbType` 的用户类型先 `to_db()`
+/// basalt 的值 → Value。`?T` 的 null 是 NULL；有 `DbType` 的用户类型先 `to_db()`；枚举是成员名的文本
 pub fn value_of(v: $T) Value {
     const k = #type_kind(T);
     if (k == .optional) {
@@ -56,6 +56,7 @@ pub fn value_of(v: $T) Value {
     if (k == .int) return .{ .int = v as i64 };
     if (k == .float) return .{ .float = v as f64 };
     if (k == .bool) return .{ .boolean = v };
+    if (k == .enum_) return .{ .text = #tag_name(v) }; // 枚举存成成员的名字（文本）：读得懂，成员换了次序也不乱
     if (T == time.Date) return .{ .date = v };
     if (T == time.DateTime) return .{ .datetime = v };
     if (T == bytes.Uuid) return .{ .uuid = v };

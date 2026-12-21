@@ -105,10 +105,24 @@ pub fn read_column(F: type, src: $S, i: i32) !F {
             const raw = (try src.column(?E.DbType, i)) ?? return null;
             return try from_db_of(E, raw);
         }
+        if (#type_kind(E) == .enum_) {
+            const t = (try src.column(?[]const u8, i)) ?? return null;
+            return try enum_named(E, t);
+        }
     } else if (#has_decl(F, "DbType")) {
         return try from_db_of(F, try src.column(F.DbType, i));
+    } else if (#type_kind(F) == .enum_) {
+        return try enum_named(F, try src.column([]const u8, i));
     }
     return src.column(F, i);
+}
+
+// 枚举列：文本是成员的名字；库里是不认识的值报 bad_value（不悄悄当成哪个成员）
+fn enum_named(F: type, t: []const u8) !F {
+    for f in #fields(F) {
+        if (t == f.name) return #field(F, f.name);
+    }
+    return error.bad_value;
 }
 
 // from_db 返回 F 或者 !F 都认（没有失败路径的不用写 !）
