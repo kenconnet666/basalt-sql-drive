@@ -1,7 +1,7 @@
 //*
 交给驱动的参数值，和结果里文本的拷贝。
 
-- `Value`：一个参数（NULL、整数、浮点、文本、二进制、布尔、日期、日期时间、UUID、十进制）；ORM（basalt-query）渲染出的 SQL 带的参数就是它，驱动按自己的协议绑
+- `Value`：一个参数（NULL、整数、放不进 i64 的宽整数、浮点、f80 / f128 的宽浮点、文本、二进制、布尔、日期、日期时间、UUID、十进制）；ORM（basalt-query）渲染出的 SQL 带的参数就是它，驱动按自己的协议绑
   （SQLite 按类型绑，PostgreSQL / MySQL 走文本：`texts`）；
 - `value_of(v)`：basalt 的值转成 Value，用户自己的类型走写的一侧的钩子 `to_db`（读的一侧在 row.bsl）；
 - `own(a, Row, row)`：驱动给的文本 / 字节切片只到下一次取行或者结果放掉前有效，把一行里的这类字段拷进 a。
@@ -16,7 +16,9 @@ import std.core.testing;
 pub const Value = union(enum) {
     null_: void,
     int: i64,
-    float: f64,
+    big: Big, // 放不进 i64 的整数（u64 的大值、i128 / u128、到 256 位的 iN / uN）：驱动写成十进制文本（PG NUMERIC、MySQL DECIMAL / BIGINT UNSIGNED、SQLite 文本）
+    float: f64, // f16 / bf16 / f32 / f64（都是 f64 的子集，精确）
+    wide_float: f128, // f80 / f128（f80 放进 f128 是精确的）：驱动写成最短的、读回来一样的十进制（PG NUMERIC 精确；MySQL、SQLite 存文本）
     text: []const u8,
     bytes: []const u8, // 二进制（ORM 的 @Column(.{ .store = .bytes })）：SQLite 绑 BLOB，PostgreSQL 写成 \x 十六进制（文本协议里不能有 0 字节），MySQL 原样送
     boolean: bool,
@@ -26,6 +28,42 @@ pub const Value = union(enum) {
     dec: d128, // 十进制（d64 / d128）：驱动按文本送（PG numeric、MySQL DECIMAL 精确；SQLite 存成文本）
     many: Many, // 一串值（ORM 的查询里 x in 切片）：渲染 SQL 时展开成几个占位符，驱动不收它
 };
+
+/// 宽整数：绝对值和符号。内联存（不分配）：编译器生成的 param(v) 手里没有分配器；256 位已经超过 MySQL DECIMAL 的上限（65 位十进制）
+pub const Big = struct {
+    mag: u256,
+    neg: bool = false,
+
+    /// 十进制文本（拷进 a）
+    pub fn text(self: Big, a: mem.Allocator) []const u8 {
+        return if (self.neg) fmt.alloc_print(a, $"-{self.mag}") else fmt.alloc_print(a, $"{self.mag}");
+    }
+
+    /// 写进调用方的缓冲（至少 80 个字节：78 位十进制加符号）
+    pub fn buf_text(self: Big, buf: []u8) []const u8 {
+        return (if (self.neg) fmt.buf_print(buf, $"-{self.mag}") else fmt.buf_print(buf, $"{self.mag}")) catch unreachable;
+    }
+
+    /// 能按文本比大小的写法：非负的补零到 78 位（u256 的位数）——SQLite 没有比 i64 宽的整数，这样的值存成文本，
+    /// 补齐以后文本的次序就是数的次序（整数又都排在文本前面，正好都比它们小）；负的照常写（比 i64 还小的负数在 SQLite 里比不对）
+    pub fn sortable_text(self: Big, buf: []u8) []const u8 {
+        if (self.neg) return self.buf_text(buf);
+        return fmt.buf_print(buf, $"{self.mag:078}") catch unreachable;
+    }
+};
+
+// 整数 → Value：类型放得进 i64 的直接是 int；宽的（u64、i128……）值放得进 i64 也是 int（小的 u64 照常是整数），放不进是 big
+fn int_value(v: $T) Value {
+    if (#bits(T) > 256) #compile_error("sql: an integer wider than 256 bits doesn't map to a column (give the type a DbType hook)");
+    if (#bits(T) <= 63 or (#bits(T) == 64 and #is_signed(T))) return .{ .int = v as i64 };
+    if (#is_signed(T)) {
+        if (v >= -9223372036854775808 and v <= 9223372036854775807) return .{ .int = v as i64 };
+        if (v < 0) return .{ .big = .{ .mag = ((-(v + 1)) as u256) + 1, .neg = true } }; // 先 +1 再取负：最小值取负不溢出
+        return .{ .big = .{ .mag = v as u256 } };
+    }
+    if (v <= 9223372036854775807) return .{ .int = v as i64 };
+    return .{ .big = .{ .mag = v as u256 } };
+}
 
 /// 一串值的视图：不拷，指着调用的人的切片（只在那条语句执行完以前有效），at 按元素的类型转成 Value
 pub const Many = struct {
@@ -55,8 +93,8 @@ pub fn value_of(v: $T) Value {
         return .null_;
     }
     if (#has_decl(T, "DbType")) return value_of(v.to_db());
-    if (k == .int) return .{ .int = v as i64 };
-    if (k == .float) return .{ .float = v as f64 };
+    if (k == .int) return int_value(v);
+    if (k == .float) return if (#bits(T) > 64) .{ .wide_float = v as f128 } else .{ .float = v as f64 };
     if (k == .bool) return .{ .boolean = v };
     if (k == .enum_) return .{ .text = #tag_name(v) }; // 枚举存成成员的名字（文本）：读得懂，成员换了次序也不乱
     if (comptime is_decimal(T)) return .{ .dec = v as d128 };
@@ -101,7 +139,9 @@ pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]cons
         out[i] = switch (v) {
             .null_ => null,
             .int => |x| fmt.alloc_print(a, $"{x}"),
+            .big => |x| x.text(a),
             .float => |x| fmt.alloc_print(a, $"{x}"),
+            .wide_float => |x| fmt.alloc_print(a, $"{x}"),
             .text => |x| mem.dupe(a, u8, x),
             .bytes => |x| if (b.hex_bytes) hex_text(a, x) else mem.dupe(a, u8, x),
             .boolean => |x| mem.dupe(a, u8, if (x) b.yes else b.no),

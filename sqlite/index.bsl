@@ -88,7 +88,12 @@ fn bind_values(st: *Stmt, args: []const db.Value) !void {
                 try st.bind(at, none);
             },
             .int => |x| try st.bind(at, x),
+            .big => |x| { // 放不进 i64 的整数：十进制文本（补零到 78 位，文本次序就是数的次序；列没有类型亲和，原样存，读的时候按文本解析）
+                var buf: [80]u8 = undefined;
+                try st.bind(at, x.sortable_text(&buf));
+            },
             .float => |x| try st.bind(at, x),
+            .wide_float => |x| try st.bind(at, x),
             .text => |x| try st.bind(at, x),
             .bytes => |x| try st.bind_blob(at, x),
             .boolean => |x| try st.bind(at, x),
@@ -305,8 +310,18 @@ pub const Stmt = struct {
         } else if (#type_kind(T) == .bool) {
             rc = c.bind_int64(self.handle, i, if (v) 1 else 0);
         } else if (#type_kind(T) == .int) {
-            if (#bits(T) >= 64 and !#is_signed(T) and v > 0x7fff_ffff_ffff_ffff) return error.out_of_range;
-            rc = c.bind_int64(self.handle, i, v as i64);
+            switch (db.value_of(v)) { // 值放得进 i64 绑整数；宽的（u64 的大值、i128……）绑补零的十进制文本（同 bind_values）
+                .int => |x| rc = c.bind_int64(self.handle, i, x),
+                .big => |x| {
+                    var buf: [80]u8 = undefined;
+                    rc = bind_copy(self.handle, i, x.sortable_text(&buf));
+                },
+                else => unreachable,
+            }
+        } else if (#type_kind(T) == .float and #bits(T) > 64) {
+            // f80 / f128：最短的十进制文本（REAL 是 f64，会丢精度；列不写类型，文本原样存）
+            var buf: [64]u8 = undefined;
+            rc = bind_copy(self.handle, i, fmt.buf_print(&buf, $"{v}") catch return error.bind_failed);
         } else if (#type_kind(T) == .float) {
             rc = c.bind_double(self.handle, i, v as f64);
         } else if (comptime db.is_decimal(T)) {
@@ -385,11 +400,21 @@ pub const Stmt = struct {
             if (kind != c.INTEGER) return error.type_mismatch;
             return c.column_int64(self.handle, i) != 0;
         } else if (#type_kind(T) == .int) {
+            if (kind == c.TEXT and (#bits(T) > 64 or (#bits(T) == 64 and !#is_signed(T)))) { // 宽整数放不进 i64 的值存成十进制文本
+                const n: usize = c.column_bytes(self.handle, i) as usize;
+                const t = c.column_text(self.handle, i) ?? return error.bad_value;
+                return fmt.parse_int(T, (t as [*]const u8)[0..n], 10) catch |e| return if (e == error.overflow) error.out_of_range else error.bad_value;
+            }
             if (kind != c.INTEGER) return error.type_mismatch;
             const v = c.column_int64(self.handle, i);
             if (!fits(T, v)) return error.out_of_range;
             return v as T;
         } else if (#type_kind(T) == .float) {
+            if (kind == c.TEXT) { // f80 / f128 存成文本（别的浮点读到文本也照写法解）
+                const n: usize = c.column_bytes(self.handle, i) as usize;
+                const t = c.column_text(self.handle, i) ?? return error.bad_value;
+                return fmt.parse_float(T, (t as [*]const u8)[0..n]) catch return error.bad_value;
+            }
             if (kind != c.FLOAT and kind != c.INTEGER) return error.type_mismatch;
             return c.column_double(self.handle, i) as T;
         } else if (comptime db.is_decimal(T)) {

@@ -40,32 +40,45 @@ basalt-sql-drive/
 
 ## 3. 类型映射
 
-机制：每个驱动声明一张“能直接支持的类型表”；用户类型走钩子；编译期按 `Row` 字段类型选编码和解码；**不支持的类型在查询处就是编译错误**，不留到运行时。
+机制：参数是 `sql.Value`（`value_of(v)` 按 basalt 的类型编译期选种类），驱动按自己的协议送（SQLite 按类型绑；PostgreSQL 的扩展查询、MySQL 的预备语句
+都按文本送：`sql.texts`）；读按 `Row` 字段的类型编译期选解法（`read_column` / `parse_text`）。用户类型走钩子；**不支持的类型在用到的地方就是编译错误**。
+建表的类型名由 ORM（basalt-query 的 `ddl.bsl` 和各方言的 `type_name`）给，下表的列类型就是它建的。整数、浮点一直支持到语言的上限能放进库里的地方（2026-12-21）。
 
-| basalt | PostgreSQL（二进制） | MySQL（二进制协议） | SQLite |
-|---|---|---|---|
-| `bool` | `bool` | `TINYINT(1)` | INTEGER 0/1 |
-| `i8` / `i16` / `i32` / `i64` | `int2` / `int2` / `int4` / `int8` | `TINYINT` / `SMALLINT` / `INT` / `BIGINT` | INTEGER |
-| `u8` / `u16` / `u32` | `int2` / `int4` / `int8`（PG 无无符号，放大一级） | 对应的 `UNSIGNED` | INTEGER |
-| `u64` | `numeric` | `BIGINT UNSIGNED` | INTEGER，超过 `i64` 最大值运行时报错 |
-| `f32` / `f64` | `float4` / `float8` | `FLOAT` / `DOUBLE` | REAL |
-| `d64`…`d512`（decimal） | `numeric` | `DECIMAL`（文本） | 文本（默认，避免精度丢失） |
-| `[]const u8`（文本） | `text` / `varchar` | `VARCHAR` / `TEXT`（`utf8mb4`） | TEXT |
-| `Bytes`（字节，与文本区分） | `bytea` | `BLOB` | BLOB |
-| `Date` / `Time` / `DateTime`（无时区） | `date` / `time` / `timestamp` | `DATE` / `TIME` / `DATETIME(6)` | 文本 ISO 8601 |
-| `Instant`（UTC 时间点） | `timestamptz` | `TIMESTAMP`（连接时区设成 UTC） | ISO 文本（列属性可选整数毫秒） |
-| `Uuid` | `uuid` | `BINARY(16)` | BLOB（列属性可选文本） |
-| `json.Value` / 可 `json_parse` 的类型 | `jsonb` | `JSON` | TEXT |
-| `[]T`（数组） | 原生数组 | 编译错误（或 JSON） | 编译错误（或 JSON） |
-| 枚举 | 文本名（或 PG 的 `ENUM`）；`@column(.as = .int)` 存整数 | `ENUM` 或整数 | 文本名或整数 |
-| `?T` | `NULL` | `NULL`（二进制协议是 NULL 位图） | `NULL` |
-| 值对象（嵌套结构体） | 展开成多列，列名带前缀 | 同 | 同 |
+| basalt | `Value` | PostgreSQL | MySQL | SQLite |
+|---|---|---|---|---|
+| `bool` | `boolean` | `BOOLEAN` | `BOOLEAN` | INTEGER 0/1 |
+| `i8` … `i32`、`u8` … `u16` | `int` | `INTEGER` | `INT` | INTEGER |
+| `i64`、`u32`、33 … 63 位 | `int` | `BIGINT` | `BIGINT` | INTEGER |
+| `u64` | 值放得进 `i64` 是 `int`、放不进是 `big` | `NUMERIC(20, 0)` | `BIGINT UNSIGNED` | 不写类型：小的存整数、大的存补零到 78 位的文本（文本次序就是数的次序） |
+| `i128` / `u128`（65 … 128 位） | 同上 | `NUMERIC(39, 0)` | `DECIMAL(39, 0)` | 同上 |
+| 129 … 256 位的 `iN` / `uN` | 同上 | `NUMERIC(78, 0)` | `DECIMAL(65, 0)`（超过 10^65 的值库里报错） | 同上 |
+| 更宽的整数 | 编译错误（`value_of` / 建表），用 `DbType` 钩子 | | | |
+| `f16` / `bf16` / `f32` / `f64` | `float`（都是 f64 的子集，精确） | `DOUBLE PRECISION` | `DOUBLE` | REAL |
+| `f80` / `f128` | `wide_float`（内联的 f128；最短的十进制） | `NUMERIC`（精确，比大小对） | `VARCHAR(64)`（文本） | 不写类型，存文本 |
+| `d64` … `d512`（十进制） | `dec` | `NUMERIC` | `DECIMAL(38, 10)` | NUMERIC（存文本，精确） |
+| `[]const u8`（文本） | `text` | `TEXT` | `TEXT`；当键 / 唯一 `VARCHAR(255)`，`length` 可指定 | TEXT |
+| 二进制（ORM 的 `@Column(.{ .store = .bytes })`） | `bytes` | `BYTEA`（写成 `\x` 十六进制，按 RowDescription 的类型解回字节） | `BLOB`（原样） | BLOB |
+| `Date` / `DateTime` | `date` / `datetime` | `DATE` / `TIMESTAMPTZ` | `DATE` / `DATETIME`（存 UTC、不带时区） | ISO 文本 |
+| `Uuid` | `uuid` | `UUID` | `CHAR(36)` | 文本 |
+| 结构体、别的切片（JSON 列） | `text`（JSON） | `JSONB` | `JSON` | TEXT |
+| 枚举 | `text`（成员名；读到不认识的名字是 `bad_value`） | TEXT | TEXT | TEXT |
+| `distinct` 类型 | 同它底下的类型 | 同 | 同 | 同 |
+| `?T` | `null_` | `NULL` | `NULL` | `NULL` |
+| 值对象（嵌套结构体） | 展开成多列，列名带前缀 | 同 | 同 | 同 |
+
+宽类型的取舍（自己定的）：
+- `Value.big` 内联存 256 位的绝对值和符号（不分配：编译器生成的查询参数 `param(v)` 手里没有分配器）；256 位已经超过 MySQL `DECIMAL` 的上限。
+- SQLite 没有比 `i64` 宽的整数：列不写类型（BLOB 亲和，值原样存；写 INTEGER / NUMERIC 的话大的文本会被转成 REAL 丢精度）。正数补零以后文本次序就是数的次序，
+  整数又都排在文本前面，所以 `u64` 的大小比较、排序都对；**比 `i64` 还小的负数**存成文本、排在所有整数后面，和别的值比大小不对。
+- `f80` / `f128` 要精确：PostgreSQL 的 `NUMERIC` 放得下它的范围和精度（无穷、NaN 要 PG 14 以上）；MySQL 的 `DOUBLE` 只有 f64 的精度、`DECIMAL` 放不下它的范围，
+  MySQL 和 SQLite 存最短的十进制文本——**在 SQL 里比大小按文本比**，要按数比用 f64。
+- 浮点的无穷、NaN：PostgreSQL 写出来是 `Infinity` / `NaN`，`std.core.fmt.parse_float` 不分大小写都认（同 Rust）。
 
 解码规则：
-1. **按位置解码**：`Plan(Row)` 的 SQL 里列的顺序就是 `Row` 字段展开后的顺序，不按列名查；
-2. **首次执行校验一次**：预编译语句第一次执行时核对服务器返回的列类型和 `Row` 字段（“第 3 列是 text，期望 i64”），以后不再查；
-3. 文本和字节的切片只在下一次 `next()` 之前有效，`collect` 时拷进分配器（同 SQLite 的 `sqlite3_column_text`）；
-4. 默认规则用列属性覆盖：`@column(.type = .text)`、`@column(.name = "user_name")`、`@column(.time = .unix_ms)`。
+1. **按位置解码**：SQL 里列的顺序就是 `Row` 字段展开后的顺序，不按列名查；
+2. 类型对不上是 `type_mismatch`、放不进目标类型是 `out_of_range`、NULL 给了不可空的字段是 `null_value`、文本不是这个类型的写法是 `bad_value`（`sql/row.bsl`）；
+3. 文本和字节的切片只在下一次 `next()` 之前有效，`collect` / `own` 时拷进分配器（同 SQLite 的 `sqlite3_column_text`）；
+4. 默认规则用 ORM 的列属性覆盖：`@Column(.{ .name = "user_name", .store = .json / .bytes / .text / .int, .length = n, .unique = true })`。
 
 用户自己的类型（用户 2026-12-20 定的约定）：写 `pub const DbType = i64;`（库里存什么，标量类型）、`pub fn to_db(self) DbType`（写：`sql.value_of` 认）、
 `pub fn from_db(x: DbType) Self` 或 `!Self`（读：`sql.read_column` 认；没有失败路径的不用写 `!`）；可选的 `?Self` 的 NULL 是 null、不进钩子，单列的结果也走钩子。
