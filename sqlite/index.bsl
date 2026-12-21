@@ -21,7 +21,7 @@ import c;
 import std.core.c as cstr;
 import std.core.mem;
 import std.core.fmt;
-import std.db;
+import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 
 pub import .tx.{Tx, Mode};
 pub import .tx.begin as begin_tx;
@@ -59,6 +59,43 @@ pub const Lease = struct {
         }
     }
 };
+
+/// 统一契约的结果游标（sql.Rows）：借来的语句一步步走（文本、字节的切片只到下一次 next 前有效）
+pub const Cursor = struct {
+    lease: Lease,
+
+    pub fn next(self: *Cursor) !bool {
+        return self.lease.stmt().step();
+    }
+
+    pub fn column(self: *Cursor, T: type, i: i32) !T {
+        return self.lease.stmt().column(T, i);
+    }
+
+    pub fn deinit(self: *Cursor) void {
+        self.lease.done();
+    }
+};
+
+// sql.Value 按类型绑（日期、日期时间、UUID 是 ISO / 标准写法的文本）
+fn bind_values(st: *Stmt, args: []const db.Value) !void {
+    for v, i in args, [0..) {
+        const at = (i + 1) as i32;
+        switch (v) {
+            .null_ => {
+                const none: ?i64 = null;
+                try st.bind(at, none);
+            },
+            .int => |x| try st.bind(at, x),
+            .float => |x| try st.bind(at, x),
+            .text => |x| try st.bind(at, x),
+            .boolean => |x| try st.bind(at, x),
+            .date => |x| try st.bind(at, x),
+            .datetime => |x| try st.bind(at, x),
+            .uuid => |x| try st.bind(at, x),
+        }
+    }
+}
 
 pub const JournalMode = enum { default, wal, delete, memory };
 pub const Synchronous = enum { default, off, normal, full };
@@ -180,6 +217,32 @@ pub const Db = struct {
         return .{ .st = .{ .handle = st, .db = self }, .slot = null };
     }
 
+    // 统一契约（sql.Conn）：结果游标的类型；新行的主键看 Exec.last_insert_id（rowid）
+    pub const Rows = Cursor;
+    pub const returning = false;
+
+    /// 统一契约：没有结果行的语句（语句缓存里借，参数按类型绑）
+    pub fn execute(self: *Db, text: []const u8, args: []const db.Value) !db.Exec {
+        var l = try self.lease(text);
+        defer l.done();
+        try bind_values(l.stmt(), args);
+        _ = try l.stmt().step();
+        return .{ .affected = self.changes() as u64, .last_insert_id = self.last_insert_rowid() };
+    }
+
+    /// 统一契约：有结果行的语句，给游标（用完 deinit 把语句还给缓存）
+    pub fn cursor(self: *Db, text: []const u8, args: []const db.Value) !Cursor {
+        var l = try self.lease(text);
+        errdefer l.done();
+        try bind_values(l.stmt(), args);
+        return .{ .lease = l };
+    }
+
+    /// 统一契约：库在进程里，没有断线这回事
+    pub fn ping(self: *Db) !void {
+        _ = self;
+    }
+
     pub fn last_insert_rowid(self: *const Db) i64 {
         return c.last_insert_rowid(self.handle);
     }
@@ -282,7 +345,7 @@ pub const Stmt = struct {
         return try self.row(Row);
     }
 
-    /// 当前行解码成 Row（std.db.decode：字段顺序就是列顺序）
+    /// 当前行解码成 Row（sql.decode：字段顺序就是列顺序）
     pub fn row(self: *Stmt, Row: type) !Row {
         return db.decode(Row, self);
     }

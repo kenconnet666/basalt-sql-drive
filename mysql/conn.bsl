@@ -12,7 +12,7 @@ import std.core.collections.{List};
 import std.core.mem;
 import std.io;
 import std.tls;
-import std.db;
+import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.fmt;
 import std.crypto.{RsaPublicKey, encrypt_oaep, Sha1};
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
@@ -63,7 +63,7 @@ pub const Result = struct {
         return self.cells.items[row * self.ncols + col];
     }
 
-    /// 第 row 行按位置解码成 Row（std.db.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
+    /// 第 row 行按位置解码成 Row（sql.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
     pub fn decode(self: *const Result, Row: type, row: usize) !Row {
         const ref = RowRef{ .res = self, .row = row };
         return db.decode(Row, &ref);
@@ -85,7 +85,35 @@ const RowRef = struct {
     }
 };
 
+/// 统一契约的结果游标（sql.Rows）：在收齐了的 Result 上一行行走
+pub const Cursor = struct {
+    res: Result,
+    at: usize = 0, // 下一行
+    cur: usize = 0, // 当前行
+
+    pub fn next(self: *Cursor) !bool {
+        if (self.at >= self.res.rows()) return false;
+        self.cur = self.at;
+        self.at += 1;
+        return true;
+    }
+
+    pub fn column(self: *const Cursor, T: type, i: i32) !T {
+        return db.parse_text(T, self.res.get(self.cur, i as usize));
+    }
+
+    pub fn deinit(self: *Cursor) void {
+        self.res.deinit();
+    }
+};
+
+const bool_text = db.BoolText{ .yes = "1", .no = "0" };
+
 pub const Conn = struct {
+    // 统一契约（sql.Conn）：结果游标的类型；新行的主键看 Exec.last_insert_id（LAST_INSERT_ID）
+    pub const Rows = Cursor;
+    pub const returning = false;
+
     a: mem.Allocator,
     io: io.Io,
     sock: io.TcpStream,
@@ -333,6 +361,22 @@ pub const Conn = struct {
             return error.server_error;
         }
         if (p.body[0] != 0x00) return error.bad_packet;
+    }
+
+    /// 统一契约：没有结果行的语句，参数是 sql.Value（按预备语句送，布尔写成 1 / 0）
+    pub fn execute(self: *Conn, text: []const u8, args: []const db.Value) !db.Exec {
+        var arena = mem.Arena.init(self.a);
+        defer arena.deinit();
+        var res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text));
+        defer res.deinit();
+        return .{ .affected = res.affected_rows, .last_insert_id = res.last_insert_id as i64 };
+    }
+
+    /// 统一契约：有结果行的语句，给游标（结果是收齐了的）
+    pub fn cursor(self: *Conn, text: []const u8, args: []const db.Value) !Cursor {
+        var arena = mem.Arena.init(self.a);
+        defer arena.deinit();
+        return .{ .res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text)) };
     }
 
     /// 文本查询（COM_QUERY）

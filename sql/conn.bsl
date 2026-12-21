@@ -1,0 +1,67 @@
+//*
+驱动的统一契约，和照着契约写的通用用法。
+
+**契约**（`Conn`、`Rows` 两个接口，按结构满足、不写 impl）：
+- `execute(text, args) !Exec`：没有结果行的语句，给影响的行数和新行的 id（数据库给得出的话）；
+- `cursor(text, args) !Rows`：有结果行的语句，给一个游标：`next()` 走到下一行，`column(T, i)` 读当前行的第 i 列（row.bsl 的 decode 认它），用完 `deinit()`；
+- `ping()`、`close()`；
+- 常量 `returning`：插入后拿新行的主键要不要写 `INSERT … RETURNING`（PostgreSQL 是 true；SQLite、MySQL 看 `Exec.last_insert_id`）。
+参数是 value.bsl 的 `Value`，SQL 里的占位照各家的写法（`?` / `$1`）——渲染 SQL 是上层（basalt-query 的方言）的事，契约只管跑。
+
+**两种用法**：
+- 具体的驱动（`sqlite.Db`、`postgres.Conn`、`mysql.Conn`）各有自己完整的 API（预备语句、事务的选项、TLS、文本结果……），只用一个数据库时直接用它；
+- 写跟数据库无关的代码（ORM、迁移、连接池）时照契约写泛型：`fn f(conn: *$C) … where C: sql.Conn`，下面的 `all` / `one` / `exec` 就是这样写的，编译期按具体的驱动展开、没有间接调用。
+
+    const users = try sql.all(a, &conn, "select id, name from users where age > ?", &.{sql.value_of(18)}, User);
+*//
+
+import std.core.mem;
+import std.core.collections.{List};
+import .value.{Value, own};
+import .row.{decode};
+
+/// execute 的结果
+pub const Exec = struct {
+    affected: u64 = 0, // 改了 / 删了 / 写了几行
+    last_insert_id: ?i64 = null, // 自增列的新值（SQLite 的 rowid、MySQL 的 LAST_INSERT_ID）；给不出的是 null（PostgreSQL 用 RETURNING）
+};
+
+/// 驱动的连接
+pub const Conn = interface {
+    const Rows: type;
+    const returning: bool;
+    fn execute(self: *Self, text: []const u8, args: []const Value) !Exec;
+    fn cursor(self: *Self, text: []const u8, args: []const Value) !Rows;
+    fn ping(self: *Self) !void;
+    fn close(self: *Self) void;
+};
+
+/// 结果游标（还要有 `column(self, T: type, i: i32) !T`：泛型的方法写不进接口，decode 按名字找）
+pub const Rows = interface {
+    fn next(self: *Self) !bool;
+    fn deinit(self: *Self) void;
+};
+
+/// 全部结果行，解码成 Row（文本字段拷进 a）
+pub fn all(a: mem.Allocator, conn: *$C, text: []const u8, args: []const Value, Row: type) ![]Row where C: Conn {
+    var rows = try conn.cursor(text, args);
+    defer rows.deinit();
+    var out = List(Row).init(a);
+    while (try rows.next()) {
+        out.push(own(a, Row, try decode(Row, &rows)));
+    }
+    return out.to_owned_slice();
+}
+
+/// 第一行（没有行是 null）
+pub fn one(a: mem.Allocator, conn: *$C, text: []const u8, args: []const Value, Row: type) !?Row where C: Conn {
+    var rows = try conn.cursor(text, args);
+    defer rows.deinit();
+    if (!try rows.next()) return null;
+    return own(a, Row, try decode(Row, &rows));
+}
+
+/// 没有结果行的语句
+pub fn exec(conn: *$C, text: []const u8, args: []const Value) !Exec where C: Conn {
+    return conn.execute(text, args);
+}

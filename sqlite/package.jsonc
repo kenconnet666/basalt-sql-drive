@@ -1,7 +1,9 @@
 // basalt-sqlite：SQLite（官方 amalgamation）的驱动，见 README.md、docs/design.md
 {
   "name": "sqlite",
-  "deps": {},
+  "deps": {
+    "sql": { "path": "../sql" },
+  },
   "c": {
     "sources": ["vendor/sqlite3.c"],
     "include": ["vendor"],

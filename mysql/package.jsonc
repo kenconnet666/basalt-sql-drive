@@ -1,5 +1,7 @@
 // basalt-mysql：见 README.md
 {
   "name": "mysql",
-  "deps": {},
+  "deps": {
+    "sql": { "path": "../sql" },
+  },
 }

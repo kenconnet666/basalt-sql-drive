@@ -1,5 +1,4 @@
 // open_with：busy_timeout / 外键 / WAL；用临时文件里的真库（:memory: 没有"别的连接"）
-import std.core.testing;
 
 fn scalar_i64(db: *Db, sql: [:0]const u8) !i64 {
     var q = try db.prepare(sql);

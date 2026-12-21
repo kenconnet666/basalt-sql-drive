@@ -1,0 +1,102 @@
+//*
+交给驱动的参数值，和结果里文本的拷贝。
+
+- `Value`：一个参数（NULL、整数、浮点、文本、布尔、日期、日期时间、UUID）；ORM（basalt-query）渲染出的 SQL 带的参数就是它，驱动按自己的协议绑
+  （SQLite 按类型绑，PostgreSQL / MySQL 走文本：`texts`）；
+- `value_of(v)`：basalt 的值转成 Value，用户自己的类型走写的一侧的钩子 `to_db`（读的一侧在 row.bsl）；
+- `own(a, Row, row)`：驱动给的文本 / 字节切片只到下一次取行或者结果放掉前有效，把一行里的这类字段拷进 a。
+*//
+
+import std.core.mem;
+import std.core.fmt;
+import std.core.time;
+import std.core.bytes;
+import std.core.testing;
+
+pub const Value = union(enum) {
+    null_: void,
+    int: i64,
+    float: f64,
+    text: []const u8,
+    boolean: bool,
+    date: time.Date, // 日期、日期时间、UUID：驱动按自己的写法绑（SQLite 是 ISO 文本，PG / MySQL 走文本协议）
+    datetime: time.DateTime,
+    uuid: bytes.Uuid,
+};
+
+/// basalt 的值 → Value。`?T` 的 null 是 NULL；有 `DbType` 的用户类型先 `to_db()`
+pub fn value_of(v: $T) Value {
+    const k = #type_kind(T);
+    if (k == .optional) {
+        if (v) |x| return value_of(x);
+        return .null_;
+    }
+    if (#has_decl(T, "DbType")) return value_of(v.to_db());
+    if (k == .int) return .{ .int = v as i64 };
+    if (k == .float) return .{ .float = v as f64 };
+    if (k == .bool) return .{ .boolean = v };
+    if (T == time.Date) return .{ .date = v };
+    if (T == time.DateTime) return .{ .datetime = v };
+    if (T == bytes.Uuid) return .{ .uuid = v };
+    return .{ .text = v };
+}
+
+/// 文本协议怎么写布尔（PostgreSQL 是 t / f，MySQL 是 1 / 0）
+pub const BoolText = struct { yes: []const u8, no: []const u8 };
+
+/// 参数都写成文本（拷进 a；NULL 是 null）：文本协议的驱动（PostgreSQL 的扩展查询、MySQL 的预备语句按文本送）用
+pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]const u8 {
+    const out = mem.alloc(a, ?[]const u8, args.len);
+    for v, i in args, [0..) {
+        out[i] = switch (v) {
+            .null_ => null,
+            .int => |x| fmt.alloc_print(a, $"{x}"),
+            .float => |x| fmt.alloc_print(a, $"{x}"),
+            .text => |x| mem.dupe(a, u8, x),
+            .boolean => |x| mem.dupe(a, u8, if (x) b.yes else b.no),
+            .date => |x| fmt.alloc_print(a, $"{x}"),
+            .datetime => |x| fmt.alloc_print(a, $"{x}"),
+            .uuid => |x| fmt.alloc_print(a, $"{x}"),
+        };
+    }
+    return out;
+}
+
+/// 一行里指着驱动缓冲的文本字段（[]const u8、?[]const u8）拷进 a；Row 不是结构体时是一列的结果
+pub fn own(a: mem.Allocator, Row: type, row: Row) Row {
+    if (Row == []const u8) return mem.dupe(a, u8, row);
+    if (Row == ?[]const u8) return if (row) |s| mem.dupe(a, u8, s) else null;
+    if (#type_kind(Row) != .struct_) return row;
+    var out = row;
+    for f in #fields(Row) {
+        if (f.type == []const u8) {
+            #field(out, f.name) = mem.dupe(a, u8, #field(row, f.name));
+        } else if (f.type == ?[]const u8) {
+            if (#field(row, f.name)) |s| #field(out, f.name) = mem.dupe(a, u8, s);
+        }
+    }
+    return out;
+}
+
+// 类型钩子：分存的金额
+const Money = struct {
+    cents: i64,
+    pub const DbType = i64;
+    pub fn to_db(self: Money) i64 {
+        return self.cents;
+    }
+};
+
+test "value_of：基本类型、可选、类型钩子" {
+    try #expect(value_of(3 as i32).int == 3 and value_of(true).boolean and value_of("x").text == "x");
+    const none: ?i64 = null;
+    try #expect(value_of(none) == .null_);
+    try #expect(value_of(Money{ .cents = 150 }).int == 150);
+}
+
+test "texts：按协议写布尔、NULL 是 null" {
+    var arena = mem.Arena.init(testing.allocator());
+    defer arena.deinit();
+    const t = texts(arena.allocator(), &.{ Value{ .int = 7 }, Value{ .boolean = true }, Value.null_, Value{ .text = "a" } }, .{ .yes = "t", .no = "f" });
+    try #expect(t[0].! == "7" and t[1].! == "t" and t[2] == null and t[3].! == "a");
+}

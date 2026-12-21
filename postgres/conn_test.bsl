@@ -2,7 +2,7 @@
 import std.core.testing;
 import std.io;
 import std.tls;
-import std.db;
+import sql as db;
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;

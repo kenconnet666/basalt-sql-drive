@@ -1,5 +1,4 @@
 // 事务：提交、回滚、defer 自动回滚、savepoint 嵌套、开始方式；SQLite（:memory:）
-import std.core.testing;
 
 fn count(db: *Db) !i64 {
     var q = try db.prepare("select count(*) from tx_t");

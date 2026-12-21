@@ -1,7 +1,7 @@
 // 事务：提交、回滚、defer 自动回滚、savepoint 嵌套、选项；对真 PostgreSQL（连不上就跳过）
 import std.core.testing;
 import std.io;
-import std.db;
+import sql as db;
 
 fn open_conn() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;

@@ -1,0 +1,89 @@
+# basalt-sql-drive 的 CI：驱动用最新的编译器和 std（basalt 的 master，还没发带它的版本），所以每个 job 先现编，再在成员目录里 basalt test。
+# 三个数据库各一个 job、各起自己的一个容器，并行跑（SQLite 是库内的，不用容器）：
+#   sqlite   ：sql、sqlite（不要服务）
+#   postgres ：postgres，连 127.0.0.1:55432
+#   mysql    ：mysql，连 127.0.0.1:53306
+# 连不上数据库的测试自己跳过（本机没装数据库的人也能跑）。现编 basalt 的步骤在 .github/actions/setup 里，三个 job 共用。
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+env:
+  BASALT_TEST_TIMEOUT: "600"
+
+jobs:
+  sqlite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: basalt-sql-drive
+      - uses: ./basalt-sql-drive/.github/actions/setup
+      - name: 测试（sql、sqlite）
+        working-directory: basalt-sql-drive
+        run: |
+          for m in sql sqlite; do
+            echo "::group::$m"
+            (cd "$m" && ../../basalt/build/linux-debug/basalt test)
+            echo "::endgroup::"
+          done
+
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:latest
+        env:
+          POSTGRES_USER: basalt
+          POSTGRES_PASSWORD: basalt
+          POSTGRES_DB: basalt
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U basalt" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: basalt-sql-drive
+      - uses: ./basalt-sql-drive/.github/actions/setup
+      - name: 测试（postgres）
+        working-directory: basalt-sql-drive/postgres
+        run: ../../basalt/build/linux-debug/basalt test
+
+  mysql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      mysql:
+        image: mysql:lts
+        env:
+          MYSQL_ROOT_PASSWORD: basalt
+          MYSQL_DATABASE: basalt
+          MYSQL_USER: basalt
+          MYSQL_PASSWORD: basalt
+        ports: ["53306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -uroot -pbasalt" --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: basalt-sql-drive
+      - uses: ./basalt-sql-drive/.github/actions/setup
+      # MySQL 9 只有 caching_sha2_password：用户在服务器的缓存里没有时不走 TLS 的登录会要求完整认证（RSA 或 TLS 都做了，
+      # 但这里先用客户端登录一次把它放进缓存，和本机的测试容器准备得一样，走最常见的快速认证路径）
+      - name: MySQL 用户登录一次（填 caching_sha2 的缓存）
+        run: |
+          id=$(docker ps -qf "ancestor=mysql:lts")
+          docker exec "$id" mysql -ubasalt -pbasalt basalt -e "select 1"
+      - name: 测试（mysql）
+        working-directory: basalt-sql-drive/mysql
+        run: ../../basalt/build/linux-debug/basalt test

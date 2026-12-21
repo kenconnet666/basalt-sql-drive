@@ -14,7 +14,8 @@ import std.core.mem;
 import std.core.testing;
 import std.core.text.url;
 import std.io;
-import .conn.{Conn, Options, TlsOptions};
+import sql as db;
+import .conn.{Conn, Options};
 
 pub const Target = struct {
     host: []const u8, // 主机名或 IP：经 io.lookup 解成地址（connect_url 做）
@@ -22,31 +23,13 @@ pub const Target = struct {
     options: Options,
 };
 
-fn count_of(s: []const u8) !u32 {
-    if (s.len == 0 or s.len > 9) return error.bad_parameter;
-    var n: u32 = 0;
-    for ch in s {
-        if (ch < '0' or ch > '9') return error.bad_parameter;
-        n = n * 10 + (ch - '0') as u32;
-    }
-    return n;
-}
-
 // 按连接串连上：解析、查主机的地址（DNS、hosts），按系统给的顺序一个个试，第一个连上的就是。
 // 连接串解出来的字符串只在握手时用，放在临时的 arena 里，返回前就放了
 pub fn connect_url(a: mem.Allocator, stream_io: io.Io, text: []const u8) !Conn {
     var arena = mem.Arena.init(a);
     defer arena.deinit();
     const t = try parse(arena.allocator(), text);
-    const addrs = try io.lookup(stream_io, arena.allocator(), t.host, t.port);
-    var last: anyerror = error.address_not_available;
-    for addr in addrs {
-        return Conn.connect(a, stream_io, addr, t.options) catch |e| {
-            last = e;
-            continue;
-        };
-    }
-    return last;
+    return db.dial(Conn, a, stream_io, t.host, t.port, t.options);
 }
 
 pub fn parse(a: mem.Allocator, text: []const u8) !Target {
@@ -68,7 +51,7 @@ pub fn parse(a: mem.Allocator, text: []const u8) !Target {
                 return error.unsupported_sslmode;
             }
         } else if (key == "statement_cache") {
-            opts.statement_cache = try count_of(val);
+            opts.statement_cache = try db.parse_count(val);
         } else {
             return error.unknown_parameter;
         }

@@ -9,3 +9,4 @@
 | 4 | 事务（`begin` / `commit` / `rollback`，`defer` / `errdefer` 的写法） | ✅（2026-12-20） |
 | 5 | 连接池、超时、取消 | ⬜ |
 | 6 | 真数据库的测试（CI 的 services），和内存查询的差分测试 | ⬜ |
+| 9 | 统一契约（sql.Conn：`execute` / `cursor` / `ping`，游标在语句缓存借出的语句上走；contract_test.bsl） | ✅（2026-12-21） |

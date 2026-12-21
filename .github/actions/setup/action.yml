@@ -1,0 +1,33 @@
+name: 准备 basalt
+description: 签出 basalt，取工具链、现编 basalt（编译器）。调用前要先把本仓库签出到 basalt-sql-drive
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: kenconnet666/basalt
+        path: basalt
+    - name: 腾出磁盘、准备工具链目录（LLVM 的包解开十来 GB）
+      shell: bash
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo mkdir -p /mnt/basalt-toolchain
+        sudo chown "$USER" /mnt/basalt-toolchain
+        mkdir -p ~/.local/share/basalt
+        ln -sfn /mnt/basalt-toolchain ~/.local/share/basalt/toolchain
+    - name: 装构建要的工具
+      shell: bash
+      run: sudo rm -f /etc/apt/sources.list.d/*microsoft* && sudo apt-get update && sudo apt-get install -y cmake ninja-build zstd
+    - name: 缓存下载好的工具链包
+      uses: actions/cache@v6
+      with:
+        path: /mnt/basalt-toolchain/downloads
+        key: toolchain-linux-x64-${{ hashFiles('basalt/tools/toolchain/toolchain.sh') }}
+    - name: 取工具链的包并解开
+      shell: bash
+      working-directory: basalt
+      run: bash tools/ci/fetch_toolchain.sh
+    - name: 编 basalt（编译器）
+      shell: bash
+      working-directory: basalt
+      run: bash build.sh debug

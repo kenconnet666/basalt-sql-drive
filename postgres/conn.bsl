@@ -12,7 +12,7 @@ import std.core.collections.{List};
 import std.core.mem;
 import std.io;
 import std.tls;
-import std.db;
+import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.fmt;
 import std.crypto.{random_bytes, Md5};
 import std.core.base64;
@@ -61,7 +61,20 @@ pub const Result = struct {
         return self.cells.items[row * self.ncols + col];
     }
 
-    /// 第 row 行按位置解码成 Row（std.db.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
+    /// 命令标签（"UPDATE 3"、"DELETE 0"、"INSERT 0 2"）最后的数：影响的行数；SELECT 是行数，DDL 是 0
+    pub fn affected_rows(self: *const Result) u64 {
+        var n: u64 = 0;
+        var mult: u64 = 1;
+        var i = self.tag.len;
+        while (i > 0 and self.tag[i - 1] >= '0' and self.tag[i - 1] <= '9') {
+            i -= 1;
+            n += (self.tag[i] - '0') as u64 * mult;
+            mult *= 10;
+        }
+        return n;
+    }
+
+    /// 第 row 行按位置解码成 Row（sql.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
     pub fn decode(self: *const Result, Row: type, row: usize) !Row {
         const ref = RowRef{ .res = self, .row = row };
         return db.decode(Row, &ref);
@@ -83,7 +96,35 @@ const RowRef = struct {
     }
 };
 
+/// 统一契约的结果游标（sql.Rows）：在收齐了的 Result 上一行行走
+pub const Cursor = struct {
+    res: Result,
+    at: usize = 0, // 下一行
+    cur: usize = 0, // 当前行
+
+    pub fn next(self: *Cursor) !bool {
+        if (self.at >= self.res.rows()) return false;
+        self.cur = self.at;
+        self.at += 1;
+        return true;
+    }
+
+    pub fn column(self: *const Cursor, T: type, i: i32) !T {
+        return db.parse_text(T, self.res.get(self.cur, i as usize));
+    }
+
+    pub fn deinit(self: *Cursor) void {
+        self.res.deinit();
+    }
+};
+
+const bool_text = db.BoolText{ .yes = "t", .no = "f" };
+
 pub const Conn = struct {
+    // 统一契约（sql.Conn）：结果游标的类型；新行的主键用 INSERT … RETURNING 拿（PostgreSQL 没有 last_insert_id）
+    pub const Rows = Cursor;
+    pub const returning = true;
+
     a: mem.Allocator,
     io: io.Io,
     sock: io.TcpStream,
@@ -304,6 +345,22 @@ pub const Conn = struct {
     pub fn ping(self: *Conn) !void {
         var r = try self.query("");
         r.deinit();
+    }
+
+    /// 统一契约：没有结果行的语句，参数是 sql.Value（布尔写成 t / f 走文本协议）
+    pub fn execute(self: *Conn, text: []const u8, args: []const db.Value) !db.Exec {
+        var arena = mem.Arena.init(self.a);
+        defer arena.deinit();
+        var res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text));
+        defer res.deinit();
+        return .{ .affected = res.affected_rows() };
+    }
+
+    /// 统一契约：有结果行的语句，给游标（结果是收齐了的）
+    pub fn cursor(self: *Conn, text: []const u8, args: []const db.Value) !Cursor {
+        var arena = mem.Arena.init(self.a);
+        defer arena.deinit();
+        return .{ .res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text)) };
     }
 
     pub fn query(self: *Conn, sql: []const u8) !Result {

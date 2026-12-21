@@ -15,7 +15,6 @@
 
 import std.core.fmt;
 import std.core.mem;
-import std.core.collections.{List};
 import .conn.{Conn};
 
 pub const Isolation = enum { default, read_uncommitted, read_committed, repeatable_read, serializable };

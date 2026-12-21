@@ -16,6 +16,7 @@ import std.core.testing;
 import std.core.text.url;
 import std.core.text.ascii;
 import std.io;
+import sql as db;
 import .conn.{Conn, Options};
 
 pub const Target = struct {
@@ -42,22 +43,12 @@ pub fn parse(a: mem.Allocator, text: []const u8) !Target {
                 return error.unsupported_ssl_mode;
             }
         } else if (p.key == "statement_cache") {
-            opts.statement_cache = try count_of(val);
+            opts.statement_cache = try db.parse_count(val);
         } else {
             return error.unknown_parameter;
         }
     }
     return .{ .host = host, .port = u.port ?? 3306, .options = opts };
-}
-
-fn count_of(s: []const u8) !u32 {
-    if (s.len == 0 or s.len > 9) return error.bad_parameter;
-    var n: u32 = 0;
-    for ch in s {
-        if (ch < '0' or ch > '9') return error.bad_parameter;
-        n = n * 10 + (ch - '0') as u32;
-    }
-    return n;
 }
 
 // 按连接串连上：解析、查主机的地址（DNS、hosts），按系统给的顺序一个个试，第一个连上的就是。
@@ -66,15 +57,7 @@ pub fn connect_url(a: mem.Allocator, stream_io: io.Io, text: []const u8) !Conn {
     var arena = mem.Arena.init(a);
     defer arena.deinit();
     const t = try parse(arena.allocator(), text);
-    const addrs = try io.lookup(stream_io, arena.allocator(), t.host, t.port);
-    var last: anyerror = error.address_not_available;
-    for addr in addrs {
-        return Conn.connect(a, stream_io, addr, t.options) catch |e| {
-            last = e;
-            continue;
-        };
-    }
-    return last;
+    return db.dial(Conn, a, stream_io, t.host, t.port, t.options);
 }
 
 test "连接串：各段、百分号编码的密码、默认端口和主机、ssl-mode、statement_cache" {
