@@ -1,0 +1,347 @@
+//*
+basalt-sqlite：直接调 C：官方 amalgamation 的 `sqlite3.c`（放 `vendor/`），用 basalt 的 clang 编、按内容缓存。
+SQLite 的调用是阻塞的；一个连接同一时刻只给一个线程用（`SQLITE_THREADSAFE=2`）。
+
+    var db = try sqlite.Db.open(":memory:");
+    defer db.close();
+    try db.exec("create table t(id integer primary key, name text, age integer)");
+    var ins = try db.prepare("insert into t(name, age) values (?, ?)");
+    defer ins.finalize();
+    try ins.run(.{ "ada", @as(?i64, 36) });
+    const Row = struct { name: []const u8, age: ?i64 };
+    var q = try db.prepare("select name, age from t order by id");
+    defer q.finalize();
+    while (try q.next(Row)) |r| { … }    // 按位置解码：Row 的字段顺序就是 select 的列顺序
+
+类型映射见 docs/design.md：整数 / 布尔 → INTEGER，浮点 → REAL，文本和字节 → TEXT / BLOB，`?T` → NULL。
+文本和字节的切片只在下一次 `next()` / `reset()` / `finalize()` 之前有效。
+*//
+
+import c;
+import std.core.c as cstr;
+import std.core.mem;
+import std.core.fmt;
+import std.db;
+
+pub import .tx.{Tx, Mode};
+pub import .tx.begin as begin_tx;
+
+// 出错时的 error：open_failed、prepare_failed、bind_failed、step_failed、exec_failed、
+// type_mismatch（这一列的类型和 Row 的字段对不上）、out_of_range（值放不进目标类型）、out_of_memory
+
+// 语句缓存：每个连接最多缓存这么多条 prepare 好的语句（按 SQL 文本找，满了淘汰最久没用的）
+const cache_size = 32;
+
+const Slot = struct {
+    sql: ?[*:0]u8 = null, // SQL 文本的拷贝（c_allocator 里，后面跟着 0）
+    len: usize = 0,
+    st: ?*c.stmt = null,
+    busy: bool = false, // 借出去了还没还
+    used: u64 = 0, // 最近一次借的时刻（Db.clock）
+};
+
+/// 借来的语句（Db.lease）：用完调 done()。缓存里的还回去（重置、清掉绑定），不在缓存里的（同一条正被借着）直接 finalize
+pub const Lease = struct {
+    st: Stmt,
+    slot: ?usize,
+
+    pub fn stmt(self: *Lease) *Stmt {
+        return &self.st;
+    }
+
+    pub fn done(self: *Lease) void {
+        if (self.slot) |i| {
+            self.st.reset();
+            self.st.clear_bindings();
+            self.st.db.slots[i].busy = false;
+        } else {
+            self.st.finalize();
+        }
+    }
+};
+
+pub const JournalMode = enum { default, wal, delete, memory };
+pub const Synchronous = enum { default, off, normal, full };
+
+/// 打开时的设置（参照 rusqlite / sqlx 的 SqliteConnectOptions）
+pub const OpenOptions = struct {
+    busy_timeout_ms: u32 = 5000, // 别的连接锁着库时等多久再报 busy（0 是马上报）
+    foreign_keys: bool = false, // SQLite 的外键默认不查，要打开
+    journal_mode: JournalMode = .default, // wal：读写互不挡（文件库推荐）
+    synchronous: Synchronous = .default,
+};
+
+pub const Db = struct {
+    handle: ?*c.sqlite3,
+    slots: [cache_size]Slot = #zero([cache_size]Slot),
+    clock: u64 = 0,
+
+    /// 用默认选项打开（busy_timeout 5 秒，别的不动）
+    pub fn open(path: [:0]const u8) !Db {
+        return open_with(path, .{});
+    }
+
+    /// 打开并按选项设好：busy_timeout（被别的连接锁住时等多久再报 busy）、外键、journal_mode、synchronous
+    pub fn open_with(path: [:0]const u8, opts: OpenOptions) !Db {
+        var h: ?*c.sqlite3 = null;
+        if (c.open(path.ptr, &h) != c.OK) {
+            _ = c.close(h);
+            return error.open_failed;
+        }
+        var conn = Db{ .handle = h };
+        errdefer conn.close();
+        if (c.busy_timeout(h, opts.busy_timeout_ms as i32) != c.OK) return error.open_failed;
+        if (opts.foreign_keys) try conn.exec("pragma foreign_keys = on");
+        switch (opts.journal_mode) {
+            .default => {},
+            .wal => try conn.exec("pragma journal_mode = wal"),
+            .delete => try conn.exec("pragma journal_mode = delete"),
+            .memory => try conn.exec("pragma journal_mode = memory"),
+        }
+        switch (opts.synchronous) {
+            .default => {},
+            .off => try conn.exec("pragma synchronous = off"),
+            .normal => try conn.exec("pragma synchronous = normal"),
+            .full => try conn.exec("pragma synchronous = full"),
+        }
+        return conn;
+    }
+
+    pub fn close(self: *Db) void {
+        for *sl in &self.slots {
+            if (sl.st != null) _ = c.finalize(sl.st);
+            if (sl.sql) |p| cstr.free_z(mem.c_allocator(), p[0..sl.len] as [:0]const u8);
+            sl.* = .{};
+        }
+        _ = c.close(self.handle);
+        self.handle = null;
+    }
+
+    /// 最近一次出错的文字（SQLite 自己的说明）
+    pub fn message(self: *const Db) []const u8 {
+        const m = c.errmsg(self.handle) ?? return "";
+        return cstr.span(m);
+    }
+
+    /// 执行没有结果的语句（可以是用 ; 分开的几条）
+    pub fn exec(self: *Db, sql: [:0]const u8) !void {
+        if (c.exec(self.handle, sql.ptr, null, null, null) != c.OK) return error.exec_failed;
+    }
+
+    pub fn prepare(self: *Db, sql: [:0]const u8) !Stmt {
+        var st: ?*c.stmt = null;
+        if (c.prepare_v2(self.handle, sql.ptr, sql.len as i32, &st, null) != c.OK) return error.prepare_failed;
+        return .{ .handle = st, .db = self };
+    }
+
+    /// 借一条带缓存的语句：同样的 SQL 文本第二次起不用再 prepare（参数不进缓存的键，值是每次绑的）。借出去的在 done() 之前不会被淘汰；
+    /// 同一条正被借着时再借，给一条不进缓存的新语句（done() 时 finalize）
+    pub fn lease(self: *Db, sql: []const u8) !Lease {
+        self.clock += 1;
+        var victim: usize = cache_size; // 空槽，或者最久没用的不忙的槽
+        var oldest: u64 = 0xffff_ffff_ffff_ffff;
+        for i in [0..cache_size) {
+            const sl = &self.slots[i];
+            if (sl.sql) |p| {
+                if (sl.len == sql.len and p[0..sl.len] == sql) {
+                    if (sl.busy) return self.lease_uncached(sql);
+                    sl.busy = true;
+                    sl.used = self.clock;
+                    return .{ .st = .{ .handle = sl.st, .db = self }, .slot = i };
+                }
+                if (!sl.busy and sl.used < oldest) {
+                    oldest = sl.used;
+                    victim = i;
+                }
+            } else if (victim == cache_size or oldest != 0) {
+                victim = i; // 空槽优先
+                oldest = 0;
+            }
+        }
+        if (victim == cache_size) return self.lease_uncached(sql); // 全忙
+        const copy = cstr.dupe_z(mem.c_allocator(), sql);
+        var st: ?*c.stmt = null;
+        if (c.prepare_v2(self.handle, copy.ptr, copy.len as i32, &st, null) != c.OK) {
+            cstr.free_z(mem.c_allocator(), copy);
+            return error.prepare_failed;
+        }
+        const sl = &self.slots[victim];
+        if (sl.st != null) _ = c.finalize(sl.st);
+        if (sl.sql) |p| cstr.free_z(mem.c_allocator(), p[0..sl.len] as [:0]const u8);
+        sl.* = .{ .sql = copy.ptr, .len = copy.len, .st = st, .busy = true, .used = self.clock };
+        return .{ .st = .{ .handle = st, .db = self }, .slot = victim };
+    }
+
+    fn lease_uncached(self: *Db, sql: []const u8) !Lease {
+        const copy = cstr.dupe_z(mem.c_allocator(), sql);
+        defer cstr.free_z(mem.c_allocator(), copy);
+        var st: ?*c.stmt = null;
+        if (c.prepare_v2(self.handle, copy.ptr, copy.len as i32, &st, null) != c.OK) return error.prepare_failed;
+        return .{ .st = .{ .handle = st, .db = self }, .slot = null };
+    }
+
+    pub fn last_insert_rowid(self: *const Db) i64 {
+        return c.last_insert_rowid(self.handle);
+    }
+
+    pub fn changes(self: *const Db) i64 {
+        return c.changes64(self.handle);
+    }
+
+    // 事务：begin 以后用 defer / errdefer 收尾——
+    //     try db.begin();
+    //     errdefer db.rollback();
+    //     …
+    //     try db.commit();
+    pub fn begin(self: *Db) !void {
+        return self.exec("begin");
+    }
+
+    pub fn commit(self: *Db) !void {
+        return self.exec("commit");
+    }
+
+    pub fn rollback(self: *Db) void {
+        self.exec("rollback") catch {};
+    }
+};
+
+pub const Stmt = struct {
+    handle: ?*c.stmt,
+    db: *Db,
+
+    pub fn finalize(self: *Stmt) void {
+        _ = c.finalize(self.handle);
+        self.handle = null;
+    }
+
+    /// 回到开头，可以再绑一组参数（已绑的值不清）
+    pub fn reset(self: *Stmt) void {
+        _ = c.reset(self.handle);
+    }
+
+    pub fn clear_bindings(self: *Stmt) void {
+        _ = c.clear_bindings(self.handle);
+    }
+
+    /// 绑第 i 个参数（从 1 数）；v 的类型编译期选编码：整数、bool、浮点、文本和字节（[]const u8）、?T（null 绑 NULL）
+    pub fn bind(self: *Stmt, i: i32, v: $T) !void {
+        var rc: i32 = c.OK;
+        if (#type_kind(T) == .optional) {
+            if (v) |x| return self.bind(i, x);
+            rc = c.bind_null(self.handle, i);
+        } else if (#type_kind(T) == .bool) {
+            rc = c.bind_int64(self.handle, i, if (v) 1 else 0);
+        } else if (#type_kind(T) == .int) {
+            if (#bits(T) >= 64 and !#is_signed(T) and v > 0x7fff_ffff_ffff_ffff) return error.out_of_range;
+            rc = c.bind_int64(self.handle, i, v as i64);
+        } else if (#type_kind(T) == .float) {
+            rc = c.bind_double(self.handle, i, v as f64);
+        } else if (#has_method(T, "parse")) {
+            // Date / DateTime / Uuid：写成 ISO 文本（SQLite 没有这些类型，文本排序就是时间顺序）
+            var buf: [64]u8 = undefined;
+            const text = fmt.buf_print(&buf, $"{v}") catch return error.bind_failed;
+            rc = bind_copy(self.handle, i, text);
+        } else {
+            // 文本 / 字节：交给 SQLite 复制（自己在 SQLite 的分配器里拷一份，用 sqlite3_free 释放，效果同 SQLITE_TRANSIENT）
+            rc = bind_copy(self.handle, i, v);
+        }
+        if (rc == c.NOMEM) return error.out_of_memory;
+        if (rc != c.OK) return error.bind_failed;
+    }
+
+    /// 一次绑完（args 是元组，按位置：1、2、3…）
+    pub fn bind_all(self: *Stmt, args: $A) !void {
+        var i: i32 = 1;
+        for f in #fields(A) {
+            try self.bind(i, #field(args, f.name));
+            i += 1;
+        }
+    }
+
+    /// 绑参数、跑一遍（没有结果行的语句：insert / update / delete）、回到开头
+    pub fn run(self: *Stmt, args: $A) !void {
+        self.reset();
+        try self.bind_all(args);
+        const rc = c.step(self.handle);
+        self.reset();
+        if (rc != c.DONE and rc != c.ROW) return error.step_failed;
+    }
+
+    /// 下一行；没有了是 false
+    pub fn step(self: *Stmt) !bool {
+        const rc = c.step(self.handle);
+        if (rc == c.ROW) return true;
+        if (rc == c.DONE) return false;
+        return error.step_failed;
+    }
+
+    /// 下一行，按位置解码成 Row（字段顺序就是列顺序）；没有了是 null
+    pub fn next(self: *Stmt, Row: type) !?Row {
+        if (!(try self.step())) return null;
+        return try self.row(Row);
+    }
+
+    /// 当前行解码成 Row（std.db.decode：字段顺序就是列顺序）
+    pub fn row(self: *Stmt, Row: type) !Row {
+        return db.decode(Row, self);
+    }
+
+    /// 当前行第 i 列（从 0 数）读成 T；类型对不上是 type_mismatch
+    pub fn column(self: *Stmt, T: type, i: i32) !T {
+        const kind = c.column_type(self.handle, i);
+        if (#type_kind(T) == .optional) {
+            if (kind == c.NULL) return null;
+            return try self.column(#elem(T), i);
+        }
+        if (kind == c.NULL) return error.type_mismatch;
+        if (#type_kind(T) == .bool) {
+            if (kind != c.INTEGER) return error.type_mismatch;
+            return c.column_int64(self.handle, i) != 0;
+        } else if (#type_kind(T) == .int) {
+            if (kind != c.INTEGER) return error.type_mismatch;
+            const v = c.column_int64(self.handle, i);
+            if (!fits(T, v)) return error.out_of_range;
+            return v as T;
+        } else if (#type_kind(T) == .float) {
+            if (kind != c.FLOAT and kind != c.INTEGER) return error.type_mismatch;
+            return c.column_double(self.handle, i) as T;
+        } else if (#has_method(T, "parse")) {
+            // Date / DateTime / Uuid 这类：文本（ISO 写法），按它的 parse 解
+            if (kind != c.TEXT) return error.type_mismatch;
+            const n: usize = c.column_bytes(self.handle, i) as usize;
+            const t = c.column_text(self.handle, i) ?? return error.bad_value;
+            return T.parse((t as [*]const u8)[0..n]) catch return error.bad_value;
+        } else {
+            // 文本 / 字节：指向 SQLite 的内部缓冲，到下一次 step / reset 前有效
+            if (kind != c.TEXT and kind != c.BLOB) return error.type_mismatch;
+            const n: usize = c.column_bytes(self.handle, i) as usize;
+            if (n == 0) return "";
+            if (kind == c.TEXT) {
+                const t = c.column_text(self.handle, i) ?? return "";
+                return (t as [*]const u8)[0..n];
+            }
+            const bl = c.column_blob(self.handle, i) ?? return "";
+            return (bl as [*]const u8)[0..n];
+        }
+    }
+};
+
+// v（SQLite 的 INTEGER 都是 i64）放得进整数类型 T 吗
+fn fits(T: type, v: i64) bool {
+    if (#is_signed(T)) {
+        if (#bits(T) >= 64) return true;
+        const lim: i64 = 1 << (#bits(T) - 1);
+        return v >= -lim and v < lim;
+    }
+    if (v < 0) return false;
+    if (#bits(T) >= 63) return true;
+    return v < (1 << #bits(T));
+}
+
+fn bind_copy(st: ?*c.stmt, i: i32, v: []const u8) i32 {
+    const raw = c.malloc64(if (v.len == 0) 1 else v.len) ?? return c.NOMEM;
+    const buf = raw as [*]u8;
+    mem.copy(buf[0..v.len], v);
+    return c.bind_text64(st, i, buf as [*:0]const u8, v.len, c.free, c.UTF8 as u8);
+}
