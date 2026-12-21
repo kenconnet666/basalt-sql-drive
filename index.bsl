@@ -23,6 +23,9 @@ import std.core.mem;
 import std.core.fmt;
 import std.db;
 
+pub import .tx.{Tx, Mode};
+pub import .tx.begin as begin_tx;
+
 // 出错时的 error：open_failed、prepare_failed、bind_failed、step_failed、exec_failed、
 // type_mismatch（这一列的类型和 Row 的字段对不上）、out_of_range（值放不进目标类型）、out_of_memory
 
