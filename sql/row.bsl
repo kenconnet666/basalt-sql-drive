@@ -72,6 +72,20 @@ pub fn decode_keyed_owned(a: mem.Allocator, Row: type, Key: type, src: $S) !Keye
     return .{ .row = row, .key = key };
 }
 
+/// 结果行、紧跟的键（外键）、再后面一列 Own（两层的嵌套投影：子行自己的主键，孙行按它拼回）
+pub fn Keyed2(Row: type, Key: type, Own: type) type {
+    return struct { row: Row, key: Key, own: Own };
+}
+
+/// 同 decode_keyed_owned，键后面再读一列 Own
+pub fn decode_keyed2_owned(a: mem.Allocator, Row: type, Key: type, Own: type, src: $S) !Keyed2(Row, Key, Own) {
+    const n: i32 = if (#type_kind(Row) != .struct_) 1 else width(Row);
+    const row = try decode_owned(a, Row, src);
+    const key = try read_owned(a, Key, src, n);
+    const own = try read_owned(a, Own, src, n + 1);
+    return .{ .row = row, .key = key, .own = own };
+}
+
 // 文本读成 []const u8 再拷一份（拷出来的是 []u8，两种字段都能放）；别的同 read_column
 fn read_owned(a: mem.Allocator, F: type, src: $S, i: i32) !F {
     if (F == []u8 or F == []const u8) return mem.dupe(a, u8, try src.column([]const u8, i));
