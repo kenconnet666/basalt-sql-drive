@@ -60,18 +60,51 @@ pub const Lease = struct {
     }
 };
 
+pub const JournalMode = enum { default, wal, delete, memory };
+pub const Synchronous = enum { default, off, normal, full };
+
+/// 打开时的设置（参照 rusqlite / sqlx 的 SqliteConnectOptions）
+pub const OpenOptions = struct {
+    busy_timeout_ms: u32 = 5000, // 别的连接锁着库时等多久再报 busy（0 是马上报）
+    foreign_keys: bool = false, // SQLite 的外键默认不查，要打开
+    journal_mode: JournalMode = .default, // wal：读写互不挡（文件库推荐）
+    synchronous: Synchronous = .default,
+};
+
 pub const Db = struct {
     handle: ?*c.sqlite3,
     slots: [cache_size]Slot = #zero([cache_size]Slot),
     clock: u64 = 0,
 
+    /// 用默认选项打开（busy_timeout 5 秒，别的不动）
     pub fn open(path: [:0]const u8) !Db {
+        return open_with(path, .{});
+    }
+
+    /// 打开并按选项设好：busy_timeout（被别的连接锁住时等多久再报 busy）、外键、journal_mode、synchronous
+    pub fn open_with(path: [:0]const u8, opts: OpenOptions) !Db {
         var h: ?*c.sqlite3 = null;
         if (c.open(path.ptr, &h) != c.OK) {
             _ = c.close(h);
             return error.open_failed;
         }
-        return .{ .handle = h };
+        var conn = Db{ .handle = h };
+        errdefer conn.close();
+        if (c.busy_timeout(h, opts.busy_timeout_ms as i32) != c.OK) return error.open_failed;
+        if (opts.foreign_keys) try conn.exec("pragma foreign_keys = on");
+        switch (opts.journal_mode) {
+            .default => {},
+            .wal => try conn.exec("pragma journal_mode = wal"),
+            .delete => try conn.exec("pragma journal_mode = delete"),
+            .memory => try conn.exec("pragma journal_mode = memory"),
+        }
+        switch (opts.synchronous) {
+            .default => {},
+            .off => try conn.exec("pragma synchronous = off"),
+            .normal => try conn.exec("pragma synchronous = normal"),
+            .full => try conn.exec("pragma synchronous = full"),
+        }
+        return conn;
     }
 
     pub fn close(self: *Db) void {
