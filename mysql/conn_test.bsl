@@ -6,6 +6,7 @@ import std.tls;
 import sql as db;
 import std.core.time;
 import std.thread;
+import std.core.mem;
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -324,4 +325,24 @@ fn all_results(c: *Conn) !void {
     }
     try #expect(all.items.len == 3);
     try #expect(all.items[0].get(0, 0).! == "1" and all.items[1].get(0, 0).! == "x" and all.items[1].ncols == 2 and all.items[2].ncols == 0);
+}
+
+test "大参数：超过 1 MiB 的走 COM_STMT_SEND_LONG_DATA 分块送，读回来一样" {
+    var c = open() ?? return;
+    defer c.close();
+    try run(&c, "drop table if exists long_t");
+    try run(&c, "create table long_t (id int, body longtext)");
+    defer run(&c, "drop table long_t") catch {};
+    const big = mem.alloc(c.a, u8, 3 * 1024 * 1024 + 17);
+    defer mem.free(c.a, big);
+    for *b, i in big, [0..) { b.* = "abcdefghij"[i % 10]; }
+    var w = try c.query_params("insert into long_t values (?, ?)", &.{ "1", big });
+    w.deinit();
+    try check_long(&c, big);
+}
+
+fn check_long(c: *Conn, big: []const u8) !void {
+    var r = try c.query_params("select length(body), body from long_t where id = ?", &.{"1"});
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "3145745" and r.get(0, 1).! == big);
 }

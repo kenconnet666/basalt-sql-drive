@@ -86,6 +86,9 @@ const RowRef = struct {
     }
 };
 
+// 参数到这么大就走 COM_STMT_SEND_LONG_DATA，一块也是这么大
+const long_data_min: usize = 1 << 20;
+
 /// 流式的结果（Conn.stream_params；也是统一契约的结果游标 sql.Rows）：列定义在开头读好，next() 从连接上读下一个二进制行、
 /// 值转成文本放在 cells 里（下一次 next 前有效）。读到 EOF / OK 是完；ERR 报 server_error。deinit 把没读完的读掉、
 /// 没进缓存的语句关掉，连接回到能发下一条的状态
@@ -707,6 +710,25 @@ pub const Conn = struct {
                 hit = self.cache.items.len - 1;
             }
         }
+        // 大的参数先用 COM_STMT_SEND_LONG_DATA 一块块送（服务器不回包、在它那里拼好）：一个包最多 16 MiB，
+        // EXECUTE 也不用把整块拷进去；EXECUTE 里这些参数只写类型、不写值
+        for p, i in params, [0..) {
+            const v = p ?? continue;
+            if (v.len < long_data_min) continue;
+            var off: usize = 0;
+            while (off < v.len) {
+                const n = #min(v.len - off, long_data_min);
+                self.w.clear();
+                const lat = self.w.begin(0);
+                self.w.int1(0x18);
+                self.w.int4(stmt_id);
+                self.w.int2(i as u16);
+                self.w.raw(v[off .. off + n]);
+                self.w.end(lat);
+                try self.flush();
+                off += n;
+            }
+        }
         // COM_STMT_EXECUTE
         self.w.clear();
         const at = self.w.begin(0);
@@ -727,6 +749,7 @@ pub const Conn = struct {
             for p in params { _ = p; self.w.int2(0x00fd); } // var_string，有符号
             for p in params {
                 if (p) |v| {
+                    if (v.len >= long_data_min) continue; // 送过了
                     self.w.lenenc(v.len as u64);
                     self.w.raw(v);
                 }
