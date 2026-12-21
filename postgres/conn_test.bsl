@@ -5,6 +5,7 @@ import std.tls;
 import sql as db;
 import std.core.time;
 import std.thread;
+import std.core.collections.{List};
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -290,4 +291,54 @@ fn expect_note(c: *Conn, payload: []const u8) !void {
     var n = try c.wait_notification();
     defer n.deinit(c.a);
     try #expect(n.channel == "basalt chan" and n.payload == payload and n.pid != 0);
+}
+
+test "COPY：copy_in 按行导入给行数、abort 一行都不进；copy_out 一行一行导出；query 里写 COPY FROM STDIN 不会卡住" {
+    var c = open() ?? return;
+    defer c.close();
+    try run(&c, "drop table if exists copy_t; create table copy_t (id int, name text)");
+    defer run(&c, "drop table copy_t") catch {};
+    try copy_rows(&c);
+    try copy_aborted(&c);
+    try #expect(try count_rows(&c) == 3);
+    try copy_back(&c);
+    if (c.query("copy copy_t from stdin")) |r| {
+        var r2 = r;
+        r2.deinit();
+        try #expect(false);
+    } else |e| try #expect(e == error.server_error);
+    try #expect(try count_rows(&c) == 3); // 连接还能用
+}
+
+fn run(c: *Conn, sql: []const u8) !void {
+    var r = try c.query(sql);
+    r.deinit();
+}
+
+fn count_rows(c: *Conn) !i64 {
+    var r = try c.query("select count(*) from copy_t");
+    defer r.deinit();
+    return db.parse_text(i64, r.get(0, 0));
+}
+
+fn copy_rows(c: *Conn) !void {
+    var w = try c.copy_in("copy copy_t (id, name) from stdin");
+    try w.write("1\tone\n2\tt");
+    try w.write("wo\n3\t\\N\n"); // 半行接着写；\N 是 NULL
+    try #expect(try w.finish() == 3);
+}
+
+fn copy_aborted(c: *Conn) !void {
+    var w = try c.copy_in("copy copy_t from stdin");
+    try w.write("9\tnine\n");
+    try w.abort("changed my mind");
+}
+
+fn copy_back(c: *Conn) !void {
+    var o = try c.copy_out("copy (select id, name from copy_t order by id) to stdout with (format csv)");
+    defer o.deinit();
+    var all = List(u8).init(c.a);
+    defer all.deinit();
+    while (try o.next()) |chunk| all.append_slice(chunk);
+    try #expect(all.items == "1,one\n2,two\n3,\n" and o.rows == 3);
 }

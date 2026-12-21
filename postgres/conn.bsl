@@ -103,6 +103,81 @@ fn tag_count(tag: []const u8) u64 {
     return n;
 }
 
+/// COPY … FROM STDIN 的写入器（Conn.copy_in）
+pub const CopyIn = struct {
+    conn: *Conn,
+
+    /// 写一段数据（可以是半行：服务器按字节流拼）；攒到 64 KiB 发一次
+    pub fn write(self: *CopyIn, data: []const u8) !void {
+        const c = self.conn;
+        var rest = data;
+        while (rest.len > 0) {
+            const n = #min(rest.len, 1 << 20); // 一条 CopyData 不要太大
+            const at = c.w.begin('d');
+            c.w.raw(rest[0..n]);
+            c.w.end(at);
+            rest = rest[n..];
+            if (c.w.bytes().len >= 64 * 1024) try c.flush();
+        }
+    }
+
+    /// 发 CopyDone、等服务器做完：导入的行数（数据不对时报 server_error，error_message 里是哪一行）
+    pub fn finish(self: *CopyIn) !u64 {
+        const c = self.conn;
+        const at = c.w.begin('c');
+        c.w.end(at);
+        try c.flush();
+        return c.copy_result();
+    }
+
+    /// 发 CopyFail：服务器丢掉这次导入（一行都不进），连接接着能用
+    pub fn abort(self: *CopyIn, reason: []const u8) !void {
+        try self.conn.copy_fail(reason);
+        if (self.conn.copy_result()) |_| {} else |e| {
+            if (e != error.server_error) return e; // CopyFail 以后服务器必然回一个错：是预料中的
+        }
+    }
+};
+
+/// COPY … TO STDOUT 的读取器（Conn.copy_out）
+pub const CopyOut = struct {
+    conn: *Conn,
+    rows: u64 = 0, // 读完以后：导出的行数
+    done: bool = false,
+    failed: bool = false,
+
+    /// 下一段数据（下一次 next 前有效）；读完给 null
+    pub fn next(self: *CopyOut) !?[]const u8 {
+        if (self.done) return null;
+        while (true) {
+            const m = try self.conn.read_message();
+            switch (m.kind) {
+                'd' => return m.body,
+                'C' => {
+                    var r = Reader{ .b = m.body };
+                    self.rows = tag_count(r.cstr() catch "");
+                },
+                'E' => {
+                    self.conn.remember_error(m.body);
+                    self.failed = true;
+                },
+                'Z' => {
+                    self.done = true;
+                    if (self.failed) return error.server_error;
+                    return null;
+                },
+                else => {}, // CopyDone
+            }
+        }
+    }
+
+    pub fn deinit(self: *CopyOut) void {
+        while (!self.done) {
+            _ = self.next() catch break;
+        }
+    }
+};
+
 /// LISTEN 收到的一条通知（字符串归它：deinit 放掉）
 pub const Notification = struct {
     pid: u32, // 发通知的后端进程
@@ -672,11 +747,88 @@ pub const Conn = struct {
             } else if (m.kind == 'E') {
                 self.remember_error(m.body);
                 failed = true;
+            } else if (m.kind == 'G') { // COPY … FROM STDIN 走了 query：告诉服务器不发数据（不然它一直等），它回一个错
+                self.copy_fail("COPY FROM STDIN goes through copy_in") catch {};
             } else if (m.kind == 'Z') {
                 if (failed) return error.server_error;
                 return res;
             }
         }
+    }
+
+    /// COPY … FROM STDIN：服务器准备好收数据以后给一个写入器。write 写数据（COPY 的文本 / CSV 格式，自己按行拼，行尾 \n），
+    /// finish 结束、给导入的行数；abort 让服务器丢掉这次导入。写完之前连接上不能发别的查询
+    pub fn copy_in(self: *Conn, sql: []const u8) !CopyIn {
+        self.w.query(sql);
+        try self.flush();
+        while (true) {
+            const m = try self.read_message();
+            switch (m.kind) {
+                'G' => return .{ .conn = self },
+                'E' => {
+                    self.remember_error(m.body);
+                    try self.until_ready();
+                    return error.server_error;
+                },
+                'Z' => return error.not_copy_in, // 不是 COPY … FROM STDIN
+                else => {},
+            }
+        }
+    }
+
+    /// COPY … TO STDOUT：next() 一段一段读（服务器一般一行一段，文本 / CSV 格式），读完给 null；没读完 deinit 把剩下的读掉
+    pub fn copy_out(self: *Conn, sql: []const u8) !CopyOut {
+        self.w.query(sql);
+        try self.flush();
+        while (true) {
+            const m = try self.read_message();
+            switch (m.kind) {
+                'H' => return .{ .conn = self },
+                'E' => {
+                    self.remember_error(m.body);
+                    try self.until_ready();
+                    return error.server_error;
+                },
+                'Z' => return error.not_copy_out, // 不是 COPY … TO STDOUT
+                else => {},
+            }
+        }
+    }
+
+    fn copy_fail(self: *Conn, reason: []const u8) !void {
+        const at = self.w.begin('f');
+        self.w.cstr(reason);
+        self.w.end(at);
+        try self.flush();
+    }
+
+    // COPY 收尾：读到 ReadyForQuery，给命令标签里的行数；中间有错报 server_error
+    fn copy_result(self: *Conn) !u64 {
+        var n: u64 = 0;
+        var failed = false;
+        while (true) {
+            const m = try self.read_message();
+            switch (m.kind) {
+                'C' => {
+                    var r = Reader{ .b = m.body };
+                    n = tag_count(r.cstr() catch "");
+                },
+                'E' => {
+                    self.remember_error(m.body);
+                    failed = true;
+                },
+                'Z' => {
+                    if (failed) return error.server_error;
+                    return n;
+                },
+                else => {},
+            }
+        }
+    }
+
+    // 读到 ReadyForQuery 为止（出错以后把这一轮的回复读完）
+    fn until_ready(self: *Conn) !void {
+        while ((try self.read_message()).kind != 'Z') {}
     }
 
     pub fn error_message(self: *const Conn) []const u8 {
