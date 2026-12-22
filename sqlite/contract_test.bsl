@@ -9,13 +9,21 @@ const Person = struct { name: []const u8, age: ?i64 };
 // 跟数据库无关的代码：只认 sql.Conn
 fn roundtrip(a: mem.Allocator, conn: *$C) !void where C: sql.Conn {
     _ = try sql.exec(conn, "create table people(id integer primary key, name text, age integer)", &.{});
-    const r = try sql.exec(conn, "insert into people(name, age) values (?, ?), (?, ?)", &.{ sql.value_of("ada"), sql.value_of(36 as i64), sql.value_of("bob"), sql.Value.null_ });
+    const r = try sql.exec(conn, "insert into people(name, age) values (?, ?), (?, ?)", &.{
+        sql.value_of("ada"), sql.value_of(36 as i64), sql.value_of("bob"), sql.Value.null_
+    });
     try #expect(r.affected == 2 and r.last_insert_id.! == 2);
     const all = try sql.all(a, conn, "select name, age from people order by id", &.{}, Person);
     try #expect(all.len == 2 and all[0].name == "ada" and all[0].age.! == 36 and all[1].age == null);
     const one = try sql.one(a, conn, "select name, age from people where name = ?", &.{sql.value_of("bob")}, Person);
     try #expect(one.!.name == "bob");
-    try #expect((try sql.one(a, conn, "select name, age from people where name = ?", &.{sql.value_of("eve")}, Person)) == null);
+    try #expect((try sql.one(
+        a,
+        conn,
+        "select name, age from people where name = ?",
+        &.{sql.value_of("eve")},
+        Person
+    )) == null);
     const n = try sql.exec(conn, "update people set age = ? where age is null", &.{sql.value_of(true)});
     try #expect(n.affected == 1);
     try conn.ping();

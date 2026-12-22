@@ -158,7 +158,8 @@ pub fn parse_text(T: type, cell: ?[]const u8) !T {
         if (s == "f" or s == "false" or s == "0" or s == "F" or s == "FALSE") return false;
         return error.bad_value;
     } else if (#type_kind(T) == .int) {
-        return fmt.parse_int(T, s, 10) catch |e| return if (e == error.overflow) error.out_of_range else error.bad_value;
+        return fmt.parse_int(T, s, 10) catch |e| return if (e == error.overflow) error.out_of_range
+            else error.bad_value;
     } else if (#type_kind(T) == .float) {
         return fmt.parse_float(T, s) catch return error.bad_value;
     } else if (comptime is_decimal(T)) {

@@ -38,7 +38,9 @@ pub fn parse(a: mem.Allocator, text: []const u8) !Target {
         if (p.key == "ssl-mode") {
             if (ascii.eql_ignore_case(val, "disabled")) {
                 opts.tls = null;
-            } else if (ascii.eql_ignore_case(val, "required") or ascii.eql_ignore_case(val, "verify_ca") or ascii.eql_ignore_case(val, "verify_identity")) {
+            } else if (ascii.eql_ignore_case(val, "required")
+                    or ascii.eql_ignore_case(val, "verify_ca")
+                    or ascii.eql_ignore_case(val, "verify_identity")) {
                 opts.tls = .{ .host = host };
             } else {
                 return error.unsupported_ssl_mode;
@@ -67,9 +69,14 @@ test "连接串：各段、百分号编码的密码、默认端口和主机、ss
     var arena = mem.Arena.init(testing.allocator());
     defer arena.deinit();
     const a = arena.allocator();
-    const t = try parse(a, "mysql://ann:p%40ss@db.internal:3307/app?ssl-mode=REQUIRED&statement_cache=8&statement_timeout=1500");
+    const t = try parse(
+        a, "mysql://ann:p%40ss@db.internal:3307/app?ssl-mode=REQUIRED&statement_cache=8&statement_timeout=1500"
+    );
     try #expect(t.options.statement_timeout_ms == 1500);
-    try #expect(t.host == "db.internal" and t.port == 3307 and t.options.user == "ann" and t.options.password == "p@ss");
+    try #expect(t.host == "db.internal"
+        and t.port == 3307
+        and t.options.user == "ann"
+        and t.options.password == "p@ss");
     try #expect(t.options.database == "app" and t.options.tls != null and t.options.statement_cache == 8);
     const d = try parse(a, "mysql://root@/");
     try #expect(d.host == "localhost" and d.port == 3306 and d.options.database == "" and d.options.tls == null);

@@ -9,7 +9,11 @@ import std.thread;
 import std.core.mem;
 
 fn open() ?Conn {
-    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt"
+    }) catch null;
 }
 
 test "简单查询" {
@@ -86,11 +90,19 @@ test "带参数的查询（二进制协议）" {
     var c = open() ?? return;
     defer c.close();
     const none: ?i32 = null;
-    var r = try c.query_args("select cast(? as signed) + cast(? as signed) as sum, cast(? as char) as s, ? as n, cast(? as signed) as b, 1.5e0 as f, date('2026-12-20') as d", .{ 40 as i64, 2 as i64, "it's", none, true });
+    var r = try c.query_args(
+        "select cast(? as signed) + cast(? as signed) as sum, cast(? as char) as s, ? as n, cast(? as signed) as b, 1.5e0 as f, date('2026-12-20') as d",
+        .{ 40 as i64, 2 as i64, "it's", none, true }
+    );
     defer r.deinit();
     const Row = struct { sum: i64, s: []const u8, n: ?i32, b: bool, f: f64, d: []const u8 };
     const row = try r.decode(Row, 0);
-    try #expect(row.sum == 42 and row.s == "it's" and row.n == null and row.b and row.f == 1.5 and row.d == "2026-12-20");
+    try #expect(row.sum == 42
+        and row.s == "it's"
+        and row.n == null
+        and row.b
+        and row.f == 1.5
+        and row.d == "2026-12-20");
 }
 
 test "二进制协议里负的有符号整数（tiny / short / long / longlong）读对，不停下" {
@@ -107,7 +119,10 @@ test "二进制协议里负的有符号整数（tiny / short / long / longlong�
     i.deinit();
     var q = try c.query_args("select a, b, c, d from t_neg where a < ?", .{0 as i64});
     defer q.deinit();
-    try #expect(q.get(0, 0).! == "-1" and q.get(0, 1).! == "-300" and q.get(0, 2).! == "-70000" and q.get(0, 3).! == "-9000000000");
+    try #expect(q.get(0, 0).! == "-1"
+        and q.get(0, 1).! == "-300"
+        and q.get(0, 2).! == "-70000"
+        and q.get(0, 3).! == "-9000000000");
 }
 
 test "二进制的写入和读出" {
@@ -117,7 +132,9 @@ test "二进制的写入和读出" {
     d.deinit();
     var e = try c.query("create table t_bin(id bigint unsigned primary key, name varchar(20), at datetime(3), score double)");
     e.deinit();
-    var i = try c.query_args("insert into t_bin values (?, ?, ?, ?)", .{ 18446744073709551615 as u64, "ada", "2026-12-20 07:30:01.250", 2.5 as f64 });
+    var i = try c.query_args("insert into t_bin values (?, ?, ?, ?)", .{
+        18446744073709551615 as u64, "ada", "2026-12-20 07:30:01.250", 2.5 as f64
+    });
     defer i.deinit();
     try #expect(i.affected_rows == 1);
     var q = try c.query_args("select id, name, at, score from t_bin where id = ?", .{18446744073709551615 as u64});
@@ -136,7 +153,12 @@ test "TLS：SSLRequest 升级、自签证书当根、完整认证、查询" {
     defer store.deinit();
     _ = store.add_pem(crt);
     const roots = store.roots();
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .tls = .{ .host = "localhost", .roots = &roots }
+    }) catch |e| {
         io.println($"skip: TLS server on 127.0.0.1:53307 not usable ({#error_name(e)})");
         return;
     };
@@ -151,7 +173,12 @@ test "TLS：证书不认识时握手失败，不是悄悄降级" {
     var store = tls.RootStore.init(testing.allocator());
     defer store.deinit();
     const roots = store.roots();
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .tls = .{ .host = "localhost", .roots = &roots }
+    }) catch |e| {
         io.println($"rejected as expected: {#error_name(e)}");
         return;
     };
@@ -162,17 +189,29 @@ test "TLS：证书不认识时握手失败，不是悄悄降级" {
 // 没有 TLS 的完整认证：用户刚建、不在服务器的 caching_sha2 缓存里，第一次登录要走 RSA 公钥加密密码
 // （测试容器：127.0.0.1:53306，root 密码 basalt；每次先重建用户，保证缓存是空的；没有容器就跳过）
 test "没有 TLS 的完整认证：向服务器要 RSA 公钥、OAEP 加密密码" {
-    var root = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "root", .password = "basalt", .database = "basalt" }) catch |e| {
+    var root = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{
+        .user = "root",
+        .password = "basalt",
+        .database = "basalt"
+    }) catch |e| {
         io.println($"skip: MySQL root login failed ({#error_name(e)})");
         return;
     };
-    const setup = [_][]const u8{ "drop user if exists 'rsa_user'@'%'", "create user 'rsa_user'@'%' identified with caching_sha2_password by 's3cret-Pa55'", "grant select on basalt.* to 'rsa_user'@'%'", "flush privileges" };
+    const setup = [_][]const u8{
+        "drop user if exists 'rsa_user'@'%'",
+        "create user 'rsa_user'@'%' identified with caching_sha2_password by 's3cret-Pa55'",
+        "grant select on basalt.* to 'rsa_user'@'%'", "flush privileges"
+    };
     for sql in setup {
         var r = try root.query(sql);
         r.deinit();
     }
     root.close();
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "rsa_user", .password = "s3cret-Pa55", .database = "basalt" }) catch |e| {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{
+        .user = "rsa_user",
+        .password = "s3cret-Pa55",
+        .database = "basalt"
+    }) catch |e| {
         io.println($"full auth failed: {#error_name(e)}");
         try #expect(false);
         return;
@@ -183,13 +222,22 @@ test "没有 TLS 的完整认证：向服务器要 RSA 公钥、OAEP 加密密�
     defer r.deinit();
     try #expect(r.get(0, 0).!.len > 0);
     // 错的密码要被拒（不是卡住、也不是悄悄过）
-    var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "rsa_user", .password = "wrong", .database = "basalt" }) catch return;
+    var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{
+        .user = "rsa_user",
+        .password = "wrong",
+        .database = "basalt"
+    }) catch return;
     bad.close();
     try #expect(false);
 }
 
 fn open_with(opts_cache: u32) ?Conn {
-    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_cache = opts_cache }) catch null;
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .statement_cache = opts_cache
+    }) catch null;
 }
 
 fn fails(c: *Conn, sql: []const u8, n: i64) bool {
@@ -263,7 +311,12 @@ test "取消：别的线程拿 cancel_token 发 KILL QUERY，SLEEP 提前返回 
 }
 
 test "语句超时：statement_timeout_ms 设会话的 max_execution_time，超时的 SELECT 报 3024" {
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_timeout_ms = 200 }) catch return;
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .statement_timeout_ms = 200
+    }) catch return;
     defer c.close();
     var s = try c.query("select @@session.max_execution_time");
     defer s.deinit();
@@ -290,7 +343,10 @@ test "流式读行：一行一行从连接上读；没读完就 deinit 也能接
 }
 
 fn stream_all(c: *Conn) !void {
-    var s = try c.stream_params("with recursive g(n) as (select 1 union all select n + 1 from g where n < ?) select n, concat('r', n) from g", &.{"1000"});
+    var s = try c.stream_params(
+        "with recursive g(n) as (select 1 union all select n + 1 from g where n < ?) select n, concat('r', n) from g",
+        &.{"1000"}
+    );
     defer s.deinit();
     var n: i64 = 0;
     var sum: i64 = 0;
@@ -304,7 +360,10 @@ fn stream_all(c: *Conn) !void {
 
 // 只读三行就不要了：deinit 把剩下的读掉
 fn stream_partly(c: *Conn) !void {
-    var s = try c.stream_params("with recursive g(n) as (select 1 union all select n + 1 from g where n < 500) select n from g", &.{});
+    var s = try c.stream_params(
+        "with recursive g(n) as (select 1 union all select n + 1 from g where n < 500) select n from g",
+        &.{}
+    );
     defer s.deinit();
     for _ in [0..3) { _ = try s.next(); }
 }
@@ -341,7 +400,10 @@ fn all_results(c: *Conn) !void {
         all.deinit();
     }
     try #expect(all.items.len == 3);
-    try #expect(all.items[0].get(0, 0).! == "1" and all.items[1].get(0, 0).! == "x" and all.items[1].ncols == 2 and all.items[2].ncols == 0);
+    try #expect(all.items[0].get(0, 0).! == "1"
+        and all.items[1].get(0, 0).! == "x"
+        and all.items[1].ncols == 2
+        and all.items[2].ncols == 0);
 }
 
 test "大参数：超过 1 MiB 的走 COM_STMT_SEND_LONG_DATA 分块送，读回来一样" {
@@ -373,7 +435,8 @@ fn stop_soon(c: *db.Canceler) void {
 fn check_limits(c: *Conn, slow: []const u8) !void {
     const started = time.Instant.now();
     c.set_limit(.{ .within_ms = 200 });
-    if (db.all(testing.allocator(), c, slow, &.{}, ?i64)) |_| try #expect(false) else |e| try #expect(e == error.timed_out);
+    if (db.all(testing.allocator(), c, slow, &.{}, ?i64)) |_| try #expect(false)
+    else |e| try #expect(e == error.timed_out);
     var stop = db.Canceler{};
     c.set_limit(.{ .canceler = &stop });
     var t = try thread.spawn(testing.allocator(), .{}, stop_soon, .{&stop});

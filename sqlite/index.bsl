@@ -434,7 +434,9 @@ pub const Stmt = struct {
             if (kind == c.TEXT and (#bits(T) > 64 or (#bits(T) == 64 and !#is_signed(T)))) { // 宽整数放不进 i64 的值存成十进制文本
                 const n: usize = c.column_bytes(self.handle, i) as usize;
                 const t = c.column_text(self.handle, i) ?? return error.bad_value;
-                return fmt.parse_int(T, (t as [*]const u8)[0..n], 10) catch |e| return if (e == error.overflow) error.out_of_range else error.bad_value;
+                return fmt.parse_int(T, (t as [*]const u8)[0..n], 10)
+                    catch |e| return if (e == error.overflow) error.out_of_range
+                    else error.bad_value;
             }
             if (kind != c.INTEGER) return error.type_mismatch;
             const v = c.column_int64(self.handle, i);

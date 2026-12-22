@@ -9,8 +9,10 @@ pub fn main() !void {
     if (c.open(":memory:", &db) != c.OK) return error.open_failed;
     defer _ = c.close(db);
     var err: ?[*]u8 = null;
-    if (c.exec(db, "create table t(id integer primary key, name text, age integer)", null, null, &err) != c.OK) return error.exec_failed;
-    if (c.exec(db, "insert into t(name, age) values ('ada', 36), ('bob', null)", null, null, &err) != c.OK) return error.exec_failed;
+    if (c.exec(db, "create table t(id integer primary key, name text, age integer)", null, null, &err) != c.OK)
+        return error.exec_failed;
+    if (c.exec(db, "insert into t(name, age) values ('ada', 36), ('bob', null)", null, null, &err) != c.OK)
+        return error.exec_failed;
 
     var st: ?*c.stmt = null;
     if (c.prepare_v2(db, "select name, age from t order by id", -1, &st, null) != c.OK) return error.prepare_failed;

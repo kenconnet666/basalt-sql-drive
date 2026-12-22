@@ -358,7 +358,18 @@ pub const Conn = struct {
         const sock = try io.TcpStream.connect(stream_io, addr);
         const wire = mem.create(a, db.Wire(CancelToken));
         wire.* = .{ .a, .io = stream_io, .sock };
-        var c = Conn{ .a = a, .wire, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .notes = List(Notification).init(a), .cache_max = opts.statement_cache as usize };
+        var c = Conn{
+            .a = a,
+            .wire,
+            .addr = addr,
+            .w = Writer.init(a),
+            .rbuf = List(u8).init(a),
+            .last_message = List(u8).init(a),
+            .cache = List(Cached).init(a),
+            .to_close = List([]u8).init(a),
+            .notes = List(Notification).init(a),
+            .cache_max = opts.statement_cache as usize
+        };
         errdefer c.close();
         if (opts.tls) |t| try c.upgrade_tls(t);
         var extra: [2][2][]const u8 = undefined;
@@ -396,7 +407,10 @@ pub const Conn = struct {
         }
         const roots = t.roots ?? &sys_roots;
         const secure = mem.create(self.a, tls.Conn);
-        secure.* = tls.Conn.connect(self.a, self.wire.reader(), self.wire.writer(), .{ .host = t.host, .roots }) catch |e| {
+        secure.* = tls.Conn.connect(self.a, self.wire.reader(), self.wire.writer(), .{
+            .host = t.host,
+            .roots
+        }) catch |e| {
             mem.destroy(self.a, secure);
             return e;
         };
@@ -503,7 +517,11 @@ pub const Conn = struct {
         const pid = try r.int32();
         const channel = try r.cstr();
         const payload = try r.cstr();
-        self.notes.push(.{ .pid = pid, .channel = mem.dupe(self.a, u8, channel), .payload = mem.dupe(self.a, u8, payload) });
+        self.notes.push(.{
+            .pid = pid,
+            .channel = mem.dupe(self.a, u8, channel),
+            .payload = mem.dupe(self.a, u8, payload)
+        });
     }
 
     /// LISTEN channel：之后别的连接 NOTIFY 这个频道，通知就会送到这个连接（频道名按标识符加引号）
@@ -723,7 +741,12 @@ pub const Conn = struct {
     /// 读完或 deinit 之前这个连接不能发别的查询；文本、字节的切片只到下一次 next 之前有效
     pub fn stream_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Stream {
         const cached = try self.send_params(sql, params);
-        return .{ .conn = self, .cached = cached, .cells = List(?[]const u8).init(self.a), .bin = List(bool).init(self.a) };
+        return .{
+            .conn = self,
+            .cached = cached,
+            .cells = List(?[]const u8).init(self.a),
+            .bin = List(bool).init(self.a)
+        };
     }
 
     // 发一条带参数的查询（Parse / Bind / Describe / Execute / Sync），回复留给调用的人读；给的是语句缓存里的下标（出错时要忘掉它）
@@ -748,7 +771,11 @@ pub const Conn = struct {
             if (cached == null) {
                 if (self.cache.items.len >= self.cache_max) self.evict();
                 self.cache_seq += 1;
-                self.cache.push(.{ .sql = mem.dupe(self.a, u8, sql), .name = fmt.alloc_print(self.a, $"s{self.cache_seq}"), .used = self.cache_clock });
+                self.cache.push(.{
+                    .sql = mem.dupe(self.a, u8, sql),
+                    .name = fmt.alloc_print(self.a, $"s{self.cache_seq}"),
+                    .used = self.cache_clock
+                });
                 cached = self.cache.items.len - 1;
                 parsed = true;
             }
@@ -815,7 +842,11 @@ pub const Conn = struct {
 
     // 收一个查询的全部回复，直到 ReadyForQuery
     fn collect(self: *Conn) !Result {
-        var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        var res = Result{
+            .a = self.a,
+            .names = List([]const u8).init(self.a),
+            .cells = List(?[]const u8).init(self.a)
+        };
         var bin = List(bool).init(self.a); // 哪几列是 bytea
         defer bin.deinit();
         errdefer res.deinit();

@@ -10,7 +10,11 @@ import std.core.mem;
 import .protocol.{array_text};
 
 fn open() ?Conn {
-    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt"
+    }) catch null;
 }
 
 test "简单查询" {
@@ -30,7 +34,9 @@ test "ping 和连接串：空查询回 ReadyForQuery，connect_url 查 localhost
     defer c.close();
     try c.ping();
     try c.ping();
-    var u = connect_url(testing.allocator(), io.blocking(), "postgres://basalt:basalt@localhost:55432/basalt?statement_cache=4") catch return;
+    var u = connect_url(
+        testing.allocator(), io.blocking(), "postgres://basalt:basalt@localhost:55432/basalt?statement_cache=4"
+    ) catch return;
     defer u.close();
     try u.ping();
     var r = try u.query("select current_database()");
@@ -74,7 +80,9 @@ test "带参数的查询（扩展协议）" {
     var c = open() ?? return;
     defer c.close();
     const none: ?i32 = null;
-    var r = try c.query_args("select $1::int8 + $2::int8 as sum, $3::text as s, $4::int4 as n, $5::bool as b", .{ 40 as i64, 2 as i64, "it's", none, true });
+    var r = try c.query_args("select $1::int8 + $2::int8 as sum, $3::text as s, $4::int4 as n, $5::bool as b", .{
+        40 as i64, 2 as i64, "it's", none, true
+    });
     defer r.deinit();
     const Row = struct { sum: i64, s: []const u8, n: ?i32, b: bool };
     const row = try r.decode(Row, 0);
@@ -96,7 +104,12 @@ test "TLS：SSLRequest 升级、自签证书当根、查询" {
     defer store.deinit();
     _ = store.add_pem(crt);
     const roots = store.roots();
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55433), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55433), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .tls = .{ .host = "localhost", .roots = &roots }
+    }) catch |e| {
         io.println($"skip: TLS server on 127.0.0.1:55433 not usable ({#error_name(e)})");
         return;
     };
@@ -111,7 +124,12 @@ test "TLS：证书不认识（根里没有它）时握手失败，不是悄悄�
     var store = tls.RootStore.init(testing.allocator());
     defer store.deinit();
     const roots = store.roots(); // 空的根
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55433), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55433), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .tls = .{ .host = "localhost", .roots = &roots }
+    }) catch |e| {
         io.println($"rejected as expected: {#error_name(e)}");
         return;
     };
@@ -121,7 +139,11 @@ test "TLS：证书不认识（根里没有它）时握手失败，不是悄悄�
 
 // md5 认证：测试容器里有个 md5user（密码 md5-Secret，pg_hba 对它要 md5）；没有这个用户就跳过
 test "md5 认证：登录成功、错密码被拒" {
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "md5user", .password = "md5-Secret", .database = "basalt" }) catch |e| {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{
+        .user = "md5user",
+        .password = "md5-Secret",
+        .database = "basalt"
+    }) catch |e| {
         io.println($"skip: md5user login failed ({#error_name(e)})");
         return;
     };
@@ -129,13 +151,22 @@ test "md5 认证：登录成功、错密码被拒" {
     var r = try c.query("select current_user");
     defer r.deinit();
     try #expect(r.get(0, 0).! == "md5user");
-    var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "md5user", .password = "nope", .database = "basalt" }) catch return;
+    var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{
+        .user = "md5user",
+        .password = "nope",
+        .database = "basalt"
+    }) catch return;
     bad.close();
     try #expect(false);
 }
 
 fn open_with(opts_cache: u32) ?Conn {
-    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_cache = opts_cache }) catch null;
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .statement_cache = opts_cache
+    }) catch null;
 }
 
 fn fails(c: *Conn, sql: []const u8, n: i64) bool {
@@ -210,7 +241,13 @@ test "取消：别的线程拿 cancel_token 发 CancelRequest，正在跑的查�
 }
 
 test "语句超时：statement_timeout_ms 进启动消息，超时的语句报 57014，application_name 服务器看得到" {
-    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_timeout_ms = 200, .application_name = "basalt-test" }) catch return;
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt",
+        .statement_timeout_ms = 200,
+        .application_name = "basalt-test"
+    }) catch return;
     defer c.close();
     var s = try c.query("show statement_timeout");
     defer s.deinit();
@@ -356,7 +393,10 @@ test "数组参数：array_text 写成数组字面量当文本参数传，any($1
     try #expect(r.get(0, 0).! == "3");
     const names = array_text(a, &[_]?[]const u8{ "a,b", "q\"t", null });
     defer mem.free(a, names);
-    var s = try c.query_params("select string_agg(coalesce(x, '<null>'), '|' order by o) from unnest($1::text[]) with ordinality u(x, o)", &.{names});
+    var s = try c.query_params(
+        "select string_agg(coalesce(x, '<null>'), '|' order by o) from unnest($1::text[]) with ordinality u(x, o)",
+        &.{names}
+    );
     defer s.deinit();
     try #expect(s.get(0, 0).! == "a,b|q\"t|<null>");
 }
@@ -375,7 +415,9 @@ test "bytea：参数写成 \\x 十六进制（带 0 字节）；一次收齐的�
     var st = try c.stream_params("select $1::bytea, 'x'::text, $1::bytea", &.{p});
     defer st.deinit();
     try #expect(try st.next());
-    try #expect((try st.column([]const u8, 0)) == raw[0..] and (try st.column([]const u8, 1)) == "x" and (try st.column([]const u8, 2)) == raw[0..]);
+    try #expect((try st.column([]const u8, 0)) == raw[0..]
+        and (try st.column([]const u8, 1)) == "x"
+        and (try st.column([]const u8, 2)) == raw[0..]);
     try #expect(!(try st.next()));
 }
 
@@ -388,7 +430,8 @@ fn stop_soon(c: *db.Canceler) void {
 fn check_limits(c: *Conn, slow: []const u8) !void {
     const started = time.Instant.now();
     c.set_limit(.{ .within_ms = 200 });
-    if (db.all(testing.allocator(), c, slow, &.{}, ?i64)) |_| try #expect(false) else |e| try #expect(e == error.timed_out);
+    if (db.all(testing.allocator(), c, slow, &.{}, ?i64)) |_| try #expect(false)
+    else |e| try #expect(e == error.timed_out);
     var stop = db.Canceler{};
     c.set_limit(.{ .canceler = &stop });
     var t = try thread.spawn(testing.allocator(), .{}, stop_soon, .{&stop});

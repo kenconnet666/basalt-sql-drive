@@ -16,8 +16,13 @@ import sql as db; // 统一抽象（契约、参数值、行解码）：本包�
 import std.core.fmt;
 import std.core.time;
 import std.crypto.{RsaPublicKey, encrypt_oaep, Sha1};
-import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
-import .protocol.{server_more_results_exists, client_found_rows, client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
+import .protocol.{
+    Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password
+};
+import .protocol.{
+    server_more_results_exists, client_found_rows, client_long_password, client_protocol_41, client_transactions,
+    client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof
+};
 
 const client_plugin_auth_lenenc_client_data: u32 = 0x200000;
 
@@ -262,7 +267,16 @@ pub const Conn = struct {
         const sock = try io.TcpStream.connect(stream_io, addr);
         const wire = mem.create(a, db.Wire(CancelToken));
         wire.* = .{ .a, .io = stream_io, .sock };
-        var c = Conn{ .a = a, .wire, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .cache_max = opts.statement_cache as usize };
+        var c = Conn{
+            .a = a,
+            .wire,
+            .addr = addr,
+            .w = Writer.init(a),
+            .rbuf = List(u8).init(a),
+            .last_message = List(u8).init(a),
+            .cache = List(Cached).init(a),
+            .cache_max = opts.statement_cache as usize
+        };
         errdefer c.close();
         try c.handshake(opts);
         if (opts.statement_timeout_ms > 0) {
@@ -271,7 +285,12 @@ pub const Conn = struct {
             var r = try c.query(text);
             r.deinit();
         }
-        c.login = .{ .user = mem.dupe(a, u8, opts.user), .password = mem.dupe(a, u8, opts.password), .database = mem.dupe(a, u8, opts.database), .statement_cache = 0 };
+        c.login = .{
+            .user = mem.dupe(a, u8, opts.user),
+            .password = mem.dupe(a, u8, opts.password),
+            .database = mem.dupe(a, u8, opts.database),
+            .statement_cache = 0
+        };
         if (opts.tls) |t| c.login.tls = .{ .host = mem.dupe(a, u8, t.host), .roots = t.roots };
         c.owns_login = true;
         c.wire.token = c.cancel_token();
@@ -371,7 +390,14 @@ pub const Conn = struct {
         }
         const h = try parse_handshake(first.body);
         self.connection_id = h.connection_id;
-        var caps: u32 = client_long_password | client_found_rows | client_protocol_41 | client_transactions | client_secure_connection | client_multi_results | client_plugin_auth | client_plugin_auth_lenenc_client_data;
+        var caps: u32 = client_long_password
+            | client_found_rows
+            | client_protocol_41
+            | client_transactions
+            | client_secure_connection
+            | client_multi_results
+            | client_plugin_auth
+            | client_plugin_auth_lenenc_client_data;
         if (opts.database.len != 0) caps |= client_connect_with_db;
         if (opts.tls != null) caps |= client_ssl;
         caps &= h.capabilities | client_connect_with_db;
@@ -424,7 +450,10 @@ pub const Conn = struct {
         }
         const roots = t.roots ?? &sys_roots;
         const secure = mem.create(self.a, tls.Conn);
-        secure.* = tls.Conn.connect(self.a, self.wire.reader(), self.wire.writer(), .{ .host = t.host, .roots }) catch |e| {
+        secure.* = tls.Conn.connect(self.a, self.wire.reader(), self.wire.writer(), .{
+            .host = t.host,
+            .roots
+        }) catch |e| {
             mem.destroy(self.a, secure);
             return e;
         };
@@ -449,7 +478,9 @@ pub const Conn = struct {
         try self.flush();
     }
 
-    fn token_for(self: *Conn, plugin: []const u8, password: []const u8, nonce: []const u8, t20: *[20]u8, t32: *[32]u8) ?[]const u8 {
+    fn token_for(
+        self: *Conn, plugin: []const u8, password: []const u8, nonce: []const u8, t20: *[20]u8, t32: *[32]u8
+    ) ?[]const u8 {
         _ = self;
         if (plugin == "mysql_native_password") return native_password(t20, password, nonce);
         if (plugin == "caching_sha2_password") return caching_sha2_password(t32, password, nonce);
@@ -585,7 +616,11 @@ pub const Conn = struct {
     // 读一个文本结果（OK，或者列定义加行），结束包里记下后面还有没有结果（self.more）
     fn read_text_result(self: *Conn) !Result {
         self.more = false;
-        var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        var res = Result{
+            .a = self.a,
+            .names = List([]const u8).init(self.a),
+            .cells = List(?[]const u8).init(self.a)
+        };
         errdefer res.deinit();
         const first = try self.read_packet();
         if (first.body.len == 0) return error.bad_packet;
@@ -654,7 +689,13 @@ pub const Conn = struct {
     /// 读完或 deinit 之前这个连接不能发别的查询；当前行的值到下一次 next 前有效
     pub fn stream_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Stream {
         const ex = try self.send_execute(sql, params);
-        var st = Stream{ .conn = self, .ex = ex, .types = List(u8).init(self.a), .unsigned = List(bool).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        var st = Stream{
+            .conn = self,
+            .ex = ex,
+            .types = List(u8).init(self.a),
+            .unsigned = List(bool).init(self.a),
+            .cells = List(?[]const u8).init(self.a)
+        };
         errdefer st.free_lists();
         st.read_header() catch |e| {
             self.drop_failed(ex);
@@ -744,7 +785,12 @@ pub const Conn = struct {
             }
             if (self.cache_max > 0) {
                 if (self.cache.items.len >= self.cache_max) try self.evict();
-                self.cache.push(.{ .sql = mem.dupe(self.a, u8, sql), .id = stmt_id, .nparams = nparams, .used = self.cache_clock });
+                self.cache.push(.{
+                    .sql = mem.dupe(self.a, u8, sql),
+                    .id = stmt_id,
+                    .nparams = nparams,
+                    .used = self.cache_clock
+                });
                 hit = self.cache.items.len - 1;
             }
         }
@@ -894,7 +940,11 @@ pub const Conn = struct {
     // COM_STMT_EXECUTE 的回复：OK、ERR 或者 列数 + 列定义 + 二进制行
     fn read_binary_result(self: *Conn) !Result {
         self.more = false;
-        var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        var res = Result{
+            .a = self.a,
+            .names = List([]const u8).init(self.a),
+            .cells = List(?[]const u8).init(self.a)
+        };
         errdefer res.deinit();
         const first = try self.read_packet();
         if (first.body.len == 0) return error.bad_packet;

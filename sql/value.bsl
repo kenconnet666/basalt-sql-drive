@@ -41,7 +41,8 @@ pub const Big = struct {
 
     /// 写进调用方的缓冲（至少 80 个字节：78 位十进制加符号）
     pub fn buf_text(self: Big, buf: []u8) []const u8 {
-        return (if (self.neg) fmt.buf_print(buf, $"-{self.mag}") else fmt.buf_print(buf, $"{self.mag}")) catch unreachable;
+        return (if (self.neg) fmt.buf_print(buf, $"-{self.mag}")
+            else fmt.buf_print(buf, $"{self.mag}")) catch unreachable;
     }
 
     /// 能按文本比大小的写法：非负的补零到 78 位（u256 的位数）——SQLite 没有比 i64 宽的整数，这样的值存成文本，
@@ -54,7 +55,8 @@ pub const Big = struct {
 
 // 整数 → Value：类型放得进 i64 的直接是 int；宽的（u64、i128……）值放得进 i64 也是 int（小的 u64 照常是整数），放不进是 big
 fn int_value(v: $T) Value {
-    if (#bits(T) > 256) #compile_error("sql: an integer wider than 256 bits doesn't map to a column (give the type a DbType hook)");
+    if (#bits(T) > 256)
+        #compile_error("sql: an integer wider than 256 bits doesn't map to a column (give the type a DbType hook)");
     if (#bits(T) <= 63 or (#bits(T) == 64 and #is_signed(T))) return .{ .int = v as i64 };
     if (#is_signed(T)) {
         if (v >= -9223372036854775808 and v <= 9223372036854775807) return .{ .int = v as i64 };
@@ -190,6 +192,10 @@ test "value_of：基本类型、可选、类型钩子" {
 test "texts：按协议写布尔、NULL 是 null" {
     var arena = mem.Arena.init(testing.allocator());
     defer arena.deinit();
-    const t = texts(arena.allocator(), &.{ Value{ .int = 7 }, Value{ .boolean = true }, Value.null_, Value{ .text = "a" } }, .{ .yes = "t", .no = "f" });
+    const t = texts(
+        arena.allocator(),
+        &.{ Value{ .int = 7 }, Value{ .boolean = true }, Value.null_, Value{ .text = "a" } },
+        .{ .yes = "t", .no = "f" }
+    );
     try #expect(t[0].! == "7" and t[1].! == "t" and t[2] == null and t[3].! == "a");
 }

@@ -105,7 +105,8 @@ pub fn Wire(Token: type) type {
                     self.stopped = time.Instant.now();
                     if (self.token) |t| t.cancel(self.a, self.io) catch {}; // 发不出去：等到 grace 为止
                 }
-                const d = if (self.watch.why == null) self.watch.step() else time.Duration{ .ns = grace.ns -| self.stopped.elapsed().ns };
+                const d = if (self.watch.why == null) self.watch.step()
+                    else time.Duration{ .ns = grace.ns -| self.stopped.elapsed().ns };
                 return self.sock.read_within(self.io, buf, d) catch |e| {
                     if (e != error.timed_out) return e;
                     const why = self.watch.why ?? continue;

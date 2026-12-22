@@ -4,7 +4,11 @@ import std.io;
 import sql as db;
 
 fn open_conn() ?Conn {
-    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt"
+    }) catch null;
 }
 
 fn exec(c: *Conn, sql: []const u8) !void {

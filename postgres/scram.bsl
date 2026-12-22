@@ -26,7 +26,12 @@ pub const Scram = struct {
     server_signature: [32]u8 = undefined,
 
     pub fn init(a: mem.Allocator, nonce: []const u8) Scram {
-        var s = Scram{ .a = a, .client_first_bare = List(u8).init(a), .server_first_msg = List(u8).init(a), .out = List(u8).init(a) };
+        var s = Scram{
+            .a = a,
+            .client_first_bare = List(u8).init(a),
+            .server_first_msg = List(u8).init(a),
+            .out = List(u8).init(a)
+        };
         s.client_first_bare.append_slice("n=,r=");
         s.client_first_bare.append_slice(nonce);
         s.nonce_len = nonce.len;
@@ -65,7 +70,8 @@ pub const Scram = struct {
             if (part[0] == 'i') iters = part[2..];
         }
         var at: usize = 0; // client-first-bare 里 ",r=" 后面就是客户端的 nonce
-        while (at + 3 <= self.client_first_bare.items.len and self.client_first_bare.items[at .. at + 3] != ",r=") : (at += 1) {}
+        while (at + 3 <= self.client_first_bare.items.len
+                and self.client_first_bare.items[at .. at + 3] != ",r=") : (at += 1) {}
         const mine = self.client_first_bare.items[at + 3 ..];
         if (combined.len <= mine.len or combined[0..mine.len] != mine) return error.bad_nonce;
         self.salt_len = try base64.decode(self.salt[0..], salt_b64);

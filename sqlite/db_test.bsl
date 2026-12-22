@@ -69,7 +69,12 @@ test "Date / DateTime / Uuid：绑成 ISO 文本、读回来按 parse 解" {
     defer q.finalize();
     const TRow = struct { d: time.Date, ts: time.DateTime, u: bytes.Uuid, nd: ?time.Date };
     const row = (try q.next(TRow)).!;
-    try #expect(row.d.year == 2024 and row.d.day == 6 and row.ts.hour == 10 and row.ts.minute == 30 and row.u.version() == 4 and row.nd == null);
+    try #expect(row.d.year == 2024
+        and row.d.day == 6
+        and row.ts.hour == 10
+        and row.ts.minute == 30
+        and row.u.version() == 4
+        and row.nd == null);
 }
 
 const Counted = struct { n: i64, at: usize };

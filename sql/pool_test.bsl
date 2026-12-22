@@ -116,7 +116,12 @@ test "连接池：8 个线程抢 2 个名额，同时在用的不超过 2、每�
 fn contend(counts: *Counts) !void {
     var pool = Pool(Fake, *Counts).init(testing.allocator(), 2, counts, connect);
     defer pool.deinit();
-    var s = Shared{ .pool = &pool, .in_use = Atomic(u32).init(0), .peak = Atomic(u32).init(0), .done = Atomic(u32).init(0) };
+    var s = Shared{
+        .pool = &pool,
+        .in_use = Atomic(u32).init(0),
+        .peak = Atomic(u32).init(0),
+        .done = Atomic(u32).init(0)
+    };
     var ts: [8]thread.Thread(void) = undefined;
     for i in [0..8) {
         ts[i] = try thread.spawn(testing.allocator(), .{}, worker, .{&s});

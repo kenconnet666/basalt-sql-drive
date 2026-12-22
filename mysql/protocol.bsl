@@ -354,7 +354,8 @@ test "认证的加密：和 Python hashlib 算的一样" {
     var o2: [32]u8 = undefined;
     var hx: [64]u8 = undefined;
     try #expect(hex(&hx, native_password(&o1, "secret", &nonce)) == "b32bb3a583e1340c0a1108d58b1be49781ad8c2f");
-    try #expect(hex(&hx, caching_sha2_password(&o2, "secret", &nonce)) == "746ebe205d56a0707acb3e796e834e0dd7b1d61743b26bd5202c7a623230c7c9");
+    try #expect(hex(&hx, caching_sha2_password(&o2, "secret", &nonce))
+        == "746ebe205d56a0707acb3e796e834e0dd7b1d61743b26bd5202c7a623230c7c9");
     try #expect(native_password(&o1, "", &nonce).len == 0);
 }
 

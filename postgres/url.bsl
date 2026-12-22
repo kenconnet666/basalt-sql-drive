@@ -69,9 +69,15 @@ test "连接串：各段、百分号编码的密码、默认端口和主机、ss
     var arena = mem.Arena.init(testing.allocator());
     defer arena.deinit();
     const a = arena.allocator();
-    const t = try parse(a, "postgres://ann:p%40ss@db.internal:5433/app?sslmode=require&statement_cache=8&statement_timeout=1500&application_name=my%20app");
+    const t = try parse(
+        a,
+        "postgres://ann:p%40ss@db.internal:5433/app?sslmode=require&statement_cache=8&statement_timeout=1500&application_name=my%20app"
+    );
     try #expect(t.options.statement_timeout_ms == 1500 and t.options.application_name == "my app");
-    try #expect(t.host == "db.internal" and t.port == 5433 and t.options.user == "ann" and t.options.password == "p@ss");
+    try #expect(t.host == "db.internal"
+        and t.port == 5433
+        and t.options.user == "ann"
+        and t.options.password == "p@ss");
     try #expect(t.options.database == "app" and t.options.tls != null and t.options.statement_cache == 8);
     const d = try parse(a, "postgresql://root@/");
     try #expect(d.host == "localhost" and d.port == 5432 and d.options.database == "" and d.options.tls == null);

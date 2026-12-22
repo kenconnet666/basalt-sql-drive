@@ -129,7 +129,9 @@ pub const Writer = struct {
     }
 
     /// Bind 的头：门户名、语句名、参数的格式（0 文本 / 1 二进制，逐个）；之后逐个写参数（param / param_null），最后 bind_end 写结果的格式
-    pub fn bind_begin(self: *Writer, portal: []const u8, statement: []const u8, param_formats: []const u16, nparams: u16) usize {
+    pub fn bind_begin(
+        self: *Writer, portal: []const u8, statement: []const u8, param_formats: []const u16, nparams: u16
+    ) usize {
         const at = self.begin('B');
         self.cstr(portal);
         self.cstr(statement);
