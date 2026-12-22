@@ -5,7 +5,7 @@
   `all` / `one` 和 basalt-query 都用它；
 - `decode(Row, src)`：按位置把当前一行解码成结构体——Row 的字段顺序就是 select 的列顺序，每个字段向 src 要 `column(T, i)`；
   src 是驱动自己的行 / 语句（SQLite 的 `Stmt`、PG / MySQL 的结果游标），只要有 `fn column(self, T: type, i: i32) !T`；
-- 用户自己的类型靠钩子：`pub const DbType = i64;`、`pub fn from_db(x: DbType) Self`（或 `!Self`）读回来，写的一侧是 `to_db`（value.bsl 的 value_of）；
+- 用户自己的类型靠钩子：`pub const DbType = i64;`、`pub fn from_db(x: DbType) Self`（或 `!Self`）读回来，写的一侧是 `to_db`（value.bsl 的 value_of）；枚举只写 `pub const DbType = i32;` 就按成员的数值存、读；
 - `parse_text(T, cell)`：文本协议里的一个值（PostgreSQL、MySQL 给的都是文本）转成 T：bool、整数、浮点、文本 / 字节（不拷）、`?T`、带 `parse` 的类型（Date、DateTime、Uuid）。
 
 错误统一这几个名字：`type_mismatch`（这一列的类型和字段对不上）、`out_of_range`（值放不进目标类型）、`null_value`（NULL 给了不可空的字段）、`bad_value`（文本不是这个类型的写法）。
@@ -15,7 +15,7 @@
 *//
 
 import std.core.decimal;
-import .value.{is_decimal};
+import .value.{is_decimal, value_of};
 import std.core.fmt;
 import std.core.mem;
 import std.core.time;
@@ -127,8 +127,12 @@ fn enum_named(F: type, t: []const u8) !F {
     return error.bad_value;
 }
 
-// from_db 返回 F 或者 !F 都认（没有失败路径的不用写 !）
+// from_db 返回 F 或者 !F 都认（没有失败路径的不用写 !）。枚举没写 from_db 的按成员的数值认，不认识的报 bad_value
 fn from_db_of(F: type, raw: F.DbType) !F {
+    if (#type_kind(F) == .enum_ and !#has_decl(F, "from_db")) {
+        for f in #fields(F) { if (raw == f.value) return #field(F, f.name); }
+        return error.bad_value;
+    }
     if (#type_kind(#return_type(#TypeOf(F.from_db))) == .error_union) return try F.from_db(raw);
     return F.from_db(raw);
 }
@@ -302,4 +306,19 @@ test "decode：Row 不是结构体时读第 0 列" {
 fn fails_uuid(r: $R) bool {
     _ = r catch return true;
     return false;
+}
+
+const Rank = enum(i32) {
+    low = 1, high = 9,
+
+    pub const DbType = i32;
+};
+
+test "枚举写了 DbType：按成员的数值存、读；不认识的数报错；没写的还是成员名" {
+    const none: ?Rank = null;
+    try #expect(value_of(Rank.high).int == 9 and value_of(none) == .null_);
+    try #expect(try from_db_of(Rank, 1) == .low);
+    if (from_db_of(Rank, 2)) |_| try #expect(false) else |e| try #expect(e == error.bad_value);
+    const Plain = enum(i32) { low = 1 };
+    try #expect(value_of(Plain.low).text == "low");
 }

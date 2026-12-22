@@ -87,14 +87,14 @@ fn ManyOf(T: type) type {
     };
 }
 
-/// basalt 的值 → Value。`?T` 的 null 是 NULL；有 `DbType` 的用户类型先 `to_db()`；枚举是成员名的文本
+/// basalt 的值 → Value。`?T` 的 null 是 NULL；有 `DbType` 的用户类型先 `to_db()`；枚举是成员名的文本，写了 `pub const DbType = i32;` 的是成员的数值
 pub fn value_of(v: $T) Value {
     const k = #type_kind(T);
     if (k == .optional) {
         if (v) |x| return value_of(x);
         return .null_;
     }
-    if (#has_decl(T, "DbType")) return value_of(v.to_db());
+    if (#has_decl(T, "DbType")) return if (k == .enum_ and !#has_method(T, "to_db")) value_of(v as T.DbType) else value_of(v.to_db());
     if (k == .int) return int_value(v);
     if (k == .float) return if (#bits(T) > 64) .{ .wide_float = v as f128 } else .{ .float = v as f64 };
     if (k == .bool) return .{ .boolean = v };
