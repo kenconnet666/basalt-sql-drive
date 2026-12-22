@@ -410,7 +410,7 @@ pub const Conn = struct {
             const req = self.w.begin(seq);
             self.w.int4(caps);
             self.w.int4(0x0100_0000);
-            self.w.int1(45);
+            self.w.int1(connection_collation(h.charset));
             self.w.zeros(23);
             self.w.end(req);
             try self.flush();
@@ -427,7 +427,7 @@ pub const Conn = struct {
         const at = self.w.begin(seq);
         self.w.int4(caps);
         self.w.int4(0x0100_0000); // max packet：16M
-        self.w.int1(45); // utf8mb4_general_ci
+        self.w.int1(connection_collation(h.charset));
         self.w.zeros(23);
         self.w.cstr(opts.user);
         self.w.lenenc(token.len as u64);
@@ -1069,3 +1069,10 @@ pub const Conn = struct {
         return self.last_message.items;
     }
 };
+
+// 连接的排序规则：服务器默认的是 utf8mb4 的哪一种就用哪一种。CAST(列 AS CHAR) 的结果带着连接的排序规则，
+// 和默认建的列不一样时，两边一比较 MySQL 就报 Illegal mix of collations
+fn connection_collation(server: u8) u8 {
+    const is_utf8mb4 = server == 45 or server == 46 or server in [224..248) or server == 255;
+    return if (is_utf8mb4) server else 45; // 45：utf8mb4_general_ci，各个版本和 MariaDB 都有
+}
