@@ -104,6 +104,7 @@ pub fn Pool(C: type, O: type) type {
         }
 
         fn put_back(self: *Pool(C, O), c: *C) void {
+            if (#has_method(C, "set_limit")) c.set_limit(.{}); // 借的人设的限时、取消的开关不留给下一个
             var g = self.mutex.lock();
             self.idle.push(.{ .c = c, .since = time.Instant.now() });
             g.deinit();

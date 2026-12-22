@@ -378,3 +378,52 @@ test "bytea：参数写成 \\x 十六进制（带 0 字节）；一次收齐的�
     try #expect((try st.column([]const u8, 0)) == raw[0..] and (try st.column([]const u8, 1)) == "x" and (try st.column([]const u8, 2)) == raw[0..]);
     try #expect(!(try st.next()));
 }
+
+fn stop_soon(c: *db.Canceler) void {
+    thread.sleep(time.Duration.from_ms(200));
+    c.cancel();
+}
+
+// 两种停法报什么、多快停、停完连接照常能用；已经取消的不发
+fn check_limits(c: *Conn, slow: []const u8) !void {
+    const started = time.Instant.now();
+    c.set_limit(.{ .within_ms = 200 });
+    if (db.all(testing.allocator(), c, slow, &.{}, ?i64)) |_| try #expect(false) else |e| try #expect(e == error.timed_out);
+    var stop = db.Canceler{};
+    c.set_limit(.{ .canceler = &stop });
+    var t = try thread.spawn(testing.allocator(), .{}, stop_soon, .{&stop});
+    const r = c.execute(slow, &.{});
+    t.join();
+    if (r) |_| try #expect(false) else |e| try #expect(e == error.canceled);
+    if (c.execute("select 1", &.{})) |_| try #expect(false) else |e| try #expect(e == error.canceled);
+    try c.command("select 1"); // 控制语句不受限制
+    try #expect(started.elapsed().ms() < 5000);
+    c.set_limit(.{ .within_ms = 60000 });
+    const got = try db.all(testing.allocator(), c, "select 1", &.{}, i64);
+    defer mem.free(testing.allocator(), got);
+    try #expect(got[0] == 1);
+}
+
+test "限时、取消（set_limit）：语句在服务器上停下、报 timed_out / canceled，连接照常能用" {
+    var c = open() ?? return;
+    defer c.close();
+    try check_limits(&c, "select pg_sleep(10)");
+}
+
+fn notify_soon(s: *Conn) void {
+    thread.sleep(time.Duration.from_ms(200));
+    s.notify("basalt late", "x") catch {};
+}
+
+test "空闲时等通知：来了一条就回来，不等后面别的消息" {
+    var l = open() ?? return;
+    defer l.close();
+    var s = open() ?? return;
+    defer s.close();
+    try l.listen("basalt late");
+    var t = try thread.spawn(testing.allocator(), .{}, notify_soon, .{&s});
+    var n = try l.wait_notification();
+    defer n.deinit(testing.allocator());
+    t.join();
+    try #expect(n.payload == "x");
+}

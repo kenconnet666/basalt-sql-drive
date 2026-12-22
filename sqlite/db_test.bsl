@@ -5,6 +5,7 @@ import std.core.bytes;
 import std.core.fmt;
 import std.core.mem;
 import std.core.testing;
+import sql as contract;
 
 const Row = struct { name: []const u8, age: ?i64, ok: bool, score: f64 };
 
@@ -132,4 +133,22 @@ test "语句缓存：同一条正被借着时再借是不缓存的新语句，�
     var again = try db.lease("select v from t where v > ? order by v");
     try #expect(again.slot != null);
     again.done();
+}
+
+test "限时、取消（set_limit）：跑着的语句停下，报 timed_out / canceled；已经取消的不跑；之后照常能用" {
+    var c = try Db.open(":memory:");
+    defer c.close();
+    const endless = "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n";
+    c.set_limit(.{ .within_ms = 50 });
+    if (c.execute(endless, &.{})) |_| try #expect(false) else |e| try #expect(e == error.timed_out);
+    var stop = contract.Canceler{};
+    stop.cancel();
+    c.set_limit(.{ .canceler = &stop });
+    if (c.execute("select 1", &.{})) |_| try #expect(false) else |e| try #expect(e == error.canceled);
+    try c.command("begin"); // 控制语句不受限制
+    try c.command("rollback");
+    c.set_limit(.{});
+    const one = try contract.all(testing.allocator(), &c, "select 1", &.{}, i64);
+    defer mem.free(testing.allocator(), one);
+    try #expect(one[0] == 1);
 }

@@ -6,6 +6,8 @@
 - `cursor(text, args) !Rows`：有结果行的语句，给一个游标：`next()` 走到下一行，`column(T, i)` 读当前行的第 i 列（row.bsl 的 decode 认它），用完 `deinit()`；
 - `command(text)`：不带参数、没有结果行的控制语句（BEGIN、COMMIT、SAVEPOINT、SET……）走各家的文本协议——
   MySQL 的预处理协议不认所有语句（事务控制这类），上层（basalt-query 的事务）经它发；
+- `set_limit(Limit)`：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（wire.bsl）；到了叫数据库停下这一条，报 `error.timed_out` / `error.canceled`，
+  连接照常能用；command 不受限制；
 - `ping()`、`close()`；
 - 常量 `returning`：插入后拿新行的主键要不要写 `INSERT … RETURNING`（PostgreSQL 是 true；SQLite、MySQL 看 `Exec.last_insert_id`）。
 参数是 value.bsl 的 `Value`，SQL 里的占位照各家的写法（`?` / `$1`）——渲染 SQL 是上层（basalt-query 的方言）的事，契约只管跑。
@@ -21,6 +23,7 @@ import std.core.mem;
 import std.core.collections.{List};
 import .value.{Value};
 import .row.{decode_owned};
+import .wire.{Limit};
 
 /// execute 的结果
 pub const Exec = struct {
@@ -35,6 +38,7 @@ pub const Conn = interface {
     fn execute(self: *Self, text: []const u8, args: []const Value) !Exec;
     fn cursor(self: *Self, text: []const u8, args: []const Value) !Rows;
     fn command(self: *Self, text: []const u8) !void;
+    fn set_limit(self: *Self, l: Limit) void;
     fn ping(self: *Self) !void;
     fn close(self: *Self) void;
 };

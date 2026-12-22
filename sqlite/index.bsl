@@ -75,6 +75,7 @@ pub const Cursor = struct {
 
     pub fn deinit(self: *Cursor) void {
         self.lease.done();
+        self.lease.st.db.unwatch();
     }
 };
 
@@ -106,6 +107,12 @@ fn bind_values(st: *Stmt, args: []const db.Value) !void {
     }
 }
 
+// SQLite 每隔一段叫一次：非 0 就停下这条语句（SQLITE_INTERRUPT）
+fn on_progress(p: ?*anyopaque) i32 {
+    const w = p.! as *db.Watch;
+    return if (w.due()) 1 else 0;
+}
+
 pub const JournalMode = enum { default, wal, delete, memory };
 pub const Synchronous = enum { default, off, normal, full };
 
@@ -121,6 +128,7 @@ pub const Db = struct {
     handle: ?*c.sqlite3,
     slots: [cache_size]Slot = #zero([cache_size]Slot),
     clock: u64 = 0,
+    watch: db.Watch = .{}, // 限时、取消（set_limit）
 
     /// 用默认选项打开（busy_timeout 5 秒，别的不动）
     pub fn open(path: [:0]const u8) !Db {
@@ -232,6 +240,8 @@ pub const Db = struct {
 
     /// 统一契约：没有结果行的语句（语句缓存里借，参数按类型绑）
     pub fn execute(self: *Db, text: []const u8, args: []const db.Value) !db.Exec {
+        try self.start_watch();
+        defer self.unwatch();
         var l = try self.lease(text);
         defer l.done();
         try bind_values(l.stmt(), args);
@@ -241,11 +251,31 @@ pub const Db = struct {
 
     /// 统一契约：控制语句（BEGIN、SAVEPOINT……）；SQLite 没有两种协议，同 execute
     pub fn command(self: *Db, text: []const u8) !void {
-        _ = try self.execute(text, &.{});
+        var l = try self.lease(text);
+        defer l.done();
+        _ = try l.stmt().step();
+    }
+
+    /// 统一契约：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（sql 包的 wire.bsl）。跑语句的线程每走 1000 步虚拟机指令看一次；
+    /// 等别的连接放锁的时候不看（那段归 busy_timeout_ms 管）。同时开着几个游标时，关掉一个以后剩下的不再限时
+    pub fn set_limit(self: *Db, l: db.Limit) void {
+        self.watch.limit = l;
+    }
+
+    fn start_watch(self: *Db) !void {
+        try self.watch.begin();
+        if (self.watch.active) c.progress_handler(self.handle, 1000, on_progress, &self.watch);
+    }
+
+    fn unwatch(self: *Db) void {
+        if (self.watch.active) c.progress_handler(self.handle, 0, null, null);
+        self.watch.off();
     }
 
     /// 统一契约：有结果行的语句，给游标（用完 deinit 把语句还给缓存）
     pub fn cursor(self: *Db, text: []const u8, args: []const db.Value) !Cursor {
+        try self.start_watch();
+        errdefer self.unwatch();
         var l = try self.lease(text);
         errdefer l.done();
         try bind_values(l.stmt(), args);
@@ -374,6 +404,7 @@ pub const Stmt = struct {
         const rc = c.step(self.handle);
         if (rc == c.ROW) return true;
         if (rc == c.DONE) return false;
+        if (rc == c.INTERRUPT) return self.db.watch.why ?? error.step_failed;
         return error.step_failed;
     }
 

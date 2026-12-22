@@ -164,7 +164,7 @@ pub const CopyOut = struct {
                 },
                 'Z' => {
                     self.done = true;
-                    if (self.failed) return error.server_error;
+                    if (self.failed) return self.conn.failure();
                     return null;
                 },
                 else => {}, // CopyDone
@@ -238,9 +238,10 @@ pub const Stream = struct {
                 failed = true;
             } else if (m.kind == 'Z') {
                 self.done = true;
+                if (!failed) self.conn.wire.watch.off();
                 if (failed) {
                     if (self.cached) |i| self.conn.forget(i);
-                    return error.server_error;
+                    return self.conn.failure();
                 }
                 return false;
             }
@@ -311,7 +312,7 @@ fn bytea_decode(out: []u8, v: []const u8) ![]const u8 {
 
 const bool_text = db.BoolText{ .yes = "t", .no = "f", .hex_bytes = true };
 
-/// Conn.cancel_token 给的：发一次取消请求（不读回复，服务器发完就关）
+/// Conn.cancel_token 给的：发一次取消请求，等服务器关掉这条连接（它转给那个后端以后才关，同 libpq）
 pub const CancelToken = struct {
     addr: io.Address,
     pid: u32,
@@ -324,6 +325,8 @@ pub const CancelToken = struct {
         defer w.deinit();
         w.cancel_request(self.pid, self.secret);
         try sock.write_all(stream_io, w.bytes());
+        var end: [8]u8 = undefined;
+        _ = sock.read_within(stream_io, &end, .from_secs(5)) catch 0;
     }
 };
 
@@ -333,10 +336,8 @@ pub const Conn = struct {
     pub const returning = true;
 
     a: mem.Allocator,
-    io: io.Io,
-    sock: io.TcpStream,
-    // TLS 升级以后：套接字外面的字节流和 TLS 连接（放在堆上：Conn 是按值传的，TLS 连接里存着字节流的指针）
-    net: ?*io.Stream(io.TcpStream) = null,
+    wire: *db.Wire(CancelToken), // 套接字的收发（放在堆上：Conn 是按值传的，TLS 连接里存着它的指针）
+    // TLS 升级以后，包在 wire 外面
     secure: ?*tls.Conn = null,
     w: Writer,
     rbuf: List(u8), // 已收到还没切成消息的字节
@@ -355,7 +356,9 @@ pub const Conn = struct {
 
     pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
         const sock = try io.TcpStream.connect(stream_io, addr);
-        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .notes = List(Notification).init(a), .cache_max = opts.statement_cache as usize };
+        const wire = mem.create(a, db.Wire(CancelToken));
+        wire.* = .{ .a, .io = stream_io, .sock };
+        var c = Conn{ .a = a, .wire, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .notes = List(Notification).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         if (opts.tls) |t| try c.upgrade_tls(t);
         var extra: [2][2][]const u8 = undefined;
@@ -372,19 +375,17 @@ pub const Conn = struct {
         c.w.startup(opts.user, opts.database, extra[0..n]);
         try c.flush();
         try c.authenticate(opts);
+        c.wire.token = c.cancel_token();
         return c;
     }
 
     // SSLRequest（8 字节：长度 8、代码 80877103）→ 服务器回一个字节：S 同意、N 不支持；同意就在套接字外面握手
     fn upgrade_tls(self: *Conn, t: TlsOptions) !void {
         const request = [_]u8{ 0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f };
-        try self.sock.write_all(self.io, &request);
+        try self.wire.write(&request);
         var answer: [1]u8 = undefined;
-        const n = try self.sock.read(self.io, &answer);
+        const n = try self.wire.read(&answer);
         if (n != 1 or answer[0] != 'S') return error.tls_unsupported;
-        const net = mem.create(self.a, io.Stream(io.TcpStream));
-        net.* = io.stream(self.sock, self.io);
-        self.net = net;
         // 系统的根证书只在握手时要：握完就放
         var store = tls.RootStore.init(self.a);
         defer store.deinit();
@@ -395,7 +396,7 @@ pub const Conn = struct {
         }
         const roots = t.roots ?? &sys_roots;
         const secure = mem.create(self.a, tls.Conn);
-        secure.* = tls.Conn.connect(self.a, net.reader(), net.writer(), .{ .host = t.host, .roots }) catch |e| {
+        secure.* = tls.Conn.connect(self.a, self.wire.reader(), self.wire.writer(), .{ .host = t.host, .roots }) catch |e| {
             mem.destroy(self.a, secure);
             return e;
         };
@@ -417,8 +418,8 @@ pub const Conn = struct {
             t.deinit();
             mem.destroy(self.a, t);
         }
-        if (self.net) |n| mem.destroy(self.a, n);
-        self.sock.close(self.io);
+        self.wire.sock.close(self.wire.io);
+        mem.destroy(self.a, self.wire);
         self.w.deinit();
         self.rbuf.deinit();
         self.last_message.deinit();
@@ -437,13 +438,34 @@ pub const Conn = struct {
         if (self.secure) |t| {
             try t.writer().write(self.w.bytes());
         } else {
-            try self.sock.write_all(self.io, self.w.bytes());
+            try self.wire.write(self.w.bytes());
         }
         self.w.clear();
     }
 
+    fn fill(self: *Conn, buf: []u8) !usize {
+        return if (self.secure) |t| t.reader().read(buf) else self.wire.read(buf);
+    }
+
+    // 语句失败了报什么：是我们叫停的报为什么停，不然是 server_error（last_code、error_message 看细节）
+    fn failure(self: *Conn) anyerror {
+        const why = self.wire.watch.why;
+        self.wire.watch.off();
+        return why ?? error.server_error;
+    }
+
+    /// 统一契约：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（sql 包的 wire.bsl）
+    pub fn set_limit(self: *Conn, l: db.Limit) void {
+        self.wire.watch.limit = l;
+    }
+
     /// 读一条完整的消息（内容在下一次读之前有效）
     fn read_message(self: *Conn) !Message {
+        return (try self.next_message(false)).!;
+    }
+
+    // stop_at_note：来了通知（收进 notes）就回来、给 null——空闲时等通知用，后面可能再没有别的消息
+    fn next_message(self: *Conn, stop_at_note: bool) !?Message {
         // 上一条用掉的字节先去掉
         if (self.consumed != 0) {
             self.drop_front(self.consumed);
@@ -455,13 +477,14 @@ pub const Conn = struct {
                 if (m.kind == 'A') { // NotificationResponse：异步来的，收进 notes、接着读（调用的人只看到它等的那些消息）
                     try self.keep_notification(m.body);
                     self.drop_front(used);
+                    if (stop_at_note) return null;
                     continue;
                 }
                 self.consumed = used;
                 return m;
             }
             var tmp: [8192]u8 = undefined;
-            const n = if (self.secure) |t| try t.reader().read(&tmp) else try self.sock.read(self.io, &tmp);
+            const n = self.fill(&tmp) catch |e| return self.wire.watch.why ?? e; // TLS 那层只报 read_failed
             if (n == 0) return error.connection_closed;
             self.rbuf.append_slice(tmp[0..n]);
         }
@@ -527,13 +550,14 @@ pub const Conn = struct {
     /// 等下一条通知：已经收到的先给，没有就从连接上读到来一条为止（一直等；要能停就从别的线程 close 连接）。
     /// 这期间连接上不能发别的查询；用完 n.deinit(a)
     pub fn wait_notification(self: *Conn) !Notification {
+        self.wire.watch.off();
         while (self.notes.items.len == 0) {
-            const m = try self.read_message(); // 'A' 在 read_message 里收进 notes；空闲时别的只会是参数变了、提示
+            const m = (try self.next_message(true)) ?? break; // 'A' 收进 notes；空闲时别的只会是参数变了、提示
             switch (m.kind) {
                 'S', 'N' => {},
                 'E' => {
                     self.remember_error(m.body);
-                    return error.server_error;
+                    return self.failure();
                 },
                 else => return error.unexpected_message,
             }
@@ -619,7 +643,7 @@ pub const Conn = struct {
                 },
                 'E' => {
                     self.remember_error(m.body);
-                    return error.server_error;
+                    return self.failure();
                 },
                 else => {},
             }
@@ -638,7 +662,7 @@ pub const Conn = struct {
                 return;
             } else if (m.kind == 'E') {
                 self.remember_error(m.body);
-                return error.server_error;
+                return self.failure();
             }
         }
     }
@@ -655,6 +679,8 @@ pub const Conn = struct {
     pub fn execute(self: *Conn, text: []const u8, args: []const db.Value) !db.Exec {
         var arena = mem.Arena.init(self.a);
         defer arena.deinit();
+        try self.wire.watch.begin();
+        defer self.wire.watch.off();
         var res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text));
         defer res.deinit();
         return .{ .affected = res.affected_rows() };
@@ -670,10 +696,13 @@ pub const Conn = struct {
     pub fn cursor(self: *Conn, text: []const u8, args: []const db.Value) !Cursor {
         var arena = mem.Arena.init(self.a);
         defer arena.deinit();
+        try self.wire.watch.begin();
+        errdefer self.wire.watch.off();
         return self.stream_params(text, db.texts(arena.allocator(), args, bool_text));
     }
 
     pub fn query(self: *Conn, sql: []const u8) !Result {
+        self.wire.watch.off();
         self.w.query(sql);
         try self.flush();
         return self.collect();
@@ -834,7 +863,7 @@ pub const Conn = struct {
             } else if (m.kind == 'G') { // COPY … FROM STDIN 走了 query：告诉服务器不发数据（不然它一直等），它回一个错
                 self.copy_fail("COPY FROM STDIN goes through copy_in") catch {};
             } else if (m.kind == 'Z') {
-                if (failed) return error.server_error;
+                if (failed) return self.failure();
                 return res;
             }
         }
@@ -852,7 +881,7 @@ pub const Conn = struct {
                 'E' => {
                     self.remember_error(m.body);
                     try self.until_ready();
-                    return error.server_error;
+                    return self.failure();
                 },
                 'Z' => return error.not_copy_in, // 不是 COPY … FROM STDIN
                 else => {},
@@ -871,7 +900,7 @@ pub const Conn = struct {
                 'E' => {
                     self.remember_error(m.body);
                     try self.until_ready();
-                    return error.server_error;
+                    return self.failure();
                 },
                 'Z' => return error.not_copy_out, // 不是 COPY … TO STDOUT
                 else => {},
@@ -902,7 +931,7 @@ pub const Conn = struct {
                     failed = true;
                 },
                 'Z' => {
-                    if (failed) return error.server_error;
+                    if (failed) return self.failure();
                     return n;
                 },
                 else => {},

@@ -109,7 +109,7 @@ pub const Stream = struct {
         if (first.body.len == 0) return error.bad_packet;
         if (first.body[0] == 0xff) {
             c.remember_error(first.body);
-            return error.server_error;
+            return self.conn.failure();
         }
         if (first.body[0] == 0x00) {
             const ok = try parse_ok(first.body);
@@ -147,6 +147,17 @@ pub const Stream = struct {
     }
 
     pub fn next(self: *Stream) !bool {
+        const more = try self.next_row();
+        const why = self.conn.wire.watch.why;
+        if (why != null) { // 叫停了，它却正常结束（KILL 打断的 SLEEP 返回 1）：读完，照停了报
+            while (!self.done) _ = try self.next_row();
+        }
+        if (self.done) self.conn.wire.watch.off();
+        if (why) |e| return e;
+        return more;
+    }
+
+    fn next_row(self: *Stream) !bool {
         if (self.done) return false;
         self.clear_row();
         const c = self.conn;
@@ -156,7 +167,7 @@ pub const Stream = struct {
             c.remember_error(rp.body);
             self.done = true;
             c.drop_failed(self.ex);
-            return error.server_error;
+            return self.conn.failure();
         }
         if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
             c.more = c.more_after(rp.body);
@@ -225,10 +236,8 @@ pub const Conn = struct {
     pub const returning = false;
 
     a: mem.Allocator,
-    io: io.Io,
-    sock: io.TcpStream,
-    // TLS 升级以后：套接字外面的字节流和 TLS 连接（放在堆上：Conn 是按值传的，TLS 连接里存着字节流的指针）
-    net: ?*io.Stream(io.TcpStream) = null,
+    wire: *db.Wire(CancelToken), // 套接字的收发（放在堆上：Conn 是按值传的，TLS 连接里存着它的指针）
+    // TLS 升级以后，包在 wire 外面
     secure: ?*tls.Conn = null,
     w: Writer,
     rbuf: List(u8),
@@ -251,7 +260,9 @@ pub const Conn = struct {
 
     pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
         const sock = try io.TcpStream.connect(stream_io, addr);
-        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .cache_max = opts.statement_cache as usize };
+        const wire = mem.create(a, db.Wire(CancelToken));
+        wire.* = .{ .a, .io = stream_io, .sock };
+        var c = Conn{ .a = a, .wire, .addr = addr, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         try c.handshake(opts);
         if (opts.statement_timeout_ms > 0) {
@@ -263,6 +274,7 @@ pub const Conn = struct {
         c.login = .{ .user = mem.dupe(a, u8, opts.user), .password = mem.dupe(a, u8, opts.password), .database = mem.dupe(a, u8, opts.database), .statement_cache = 0 };
         if (opts.tls) |t| c.login.tls = .{ .host = mem.dupe(a, u8, t.host), .roots = t.roots };
         c.owns_login = true;
+        c.wire.token = c.cancel_token();
         return c;
     }
 
@@ -289,8 +301,8 @@ pub const Conn = struct {
             t.deinit();
             mem.destroy(self.a, t);
         }
-        if (self.net) |n| mem.destroy(self.a, n);
-        self.sock.close(self.io);
+        self.wire.sock.close(self.wire.io);
+        mem.destroy(self.a, self.wire);
         self.w.deinit();
         self.rbuf.deinit();
         self.last_message.deinit();
@@ -300,9 +312,25 @@ pub const Conn = struct {
         if (self.secure) |t| {
             try t.writer().write(self.w.bytes());
         } else {
-            try self.sock.write_all(self.io, self.w.bytes());
+            try self.wire.write(self.w.bytes());
         }
         self.w.clear();
+    }
+
+    fn fill(self: *Conn, buf: []u8) !usize {
+        return if (self.secure) |t| t.reader().read(buf) else self.wire.read(buf);
+    }
+
+    // 语句失败了报什么：是我们叫停的报为什么停，不然是 server_error（last_code、error_message 看细节）
+    fn failure(self: *Conn) anyerror {
+        const why = self.wire.watch.why;
+        self.wire.watch.off();
+        return why ?? error.server_error;
+    }
+
+    /// 统一契约：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（sql 包的 wire.bsl）
+    pub fn set_limit(self: *Conn, l: db.Limit) void {
+        self.wire.watch.limit = l;
     }
 
     /// 读一个包（内容在下一次读之前有效）；记下它的序号
@@ -321,7 +349,7 @@ pub const Conn = struct {
                 return p;
             }
             var tmp: [8192]u8 = undefined;
-            const n = if (self.secure) |t| try t.reader().read(&tmp) else try self.sock.read(self.io, &tmp);
+            const n = self.fill(&tmp) catch |e| return self.wire.watch.why ?? e; // TLS 那层只报 read_failed
             if (n == 0) return error.connection_closed;
             self.rbuf.append_slice(tmp[0..n]);
         }
@@ -339,7 +367,7 @@ pub const Conn = struct {
         const first = try self.read_packet();
         if (first.body.len != 0 and first.body[0] == 0xff) {
             self.remember_error(first.body);
-            return error.server_error;
+            return self.failure();
         }
         const h = try parse_handshake(first.body);
         self.connection_id = h.connection_id;
@@ -386,9 +414,6 @@ pub const Conn = struct {
     }
 
     fn upgrade_tls(self: *Conn, t: TlsOptions) !void {
-        const net = mem.create(self.a, io.Stream(io.TcpStream));
-        net.* = io.stream(self.sock, self.io);
-        self.net = net;
         // 系统的根证书只在握手时要：握完就放
         var store = tls.RootStore.init(self.a);
         defer store.deinit();
@@ -399,7 +424,7 @@ pub const Conn = struct {
         }
         const roots = t.roots ?? &sys_roots;
         const secure = mem.create(self.a, tls.Conn);
-        secure.* = tls.Conn.connect(self.a, net.reader(), net.writer(), .{ .host = t.host, .roots }) catch |e| {
+        secure.* = tls.Conn.connect(self.a, self.wire.reader(), self.wire.writer(), .{ .host = t.host, .roots }) catch |e| {
             mem.destroy(self.a, secure);
             return e;
         };
@@ -443,7 +468,7 @@ pub const Conn = struct {
             if (h == 0x00) return; // OK
             if (h == 0xff) {
                 self.remember_error(p.body);
-                return error.server_error;
+                return self.failure();
             }
             if (h == 0xfe) { // AuthSwitchRequest：插件名\0 + 新的 nonce（末尾有个 0）
                 var r = Reader{ .b = p.body };
@@ -496,7 +521,7 @@ pub const Conn = struct {
         if (p.body.len == 0) return error.bad_packet;
         if (p.body[0] == 0xff) {
             self.remember_error(p.body);
-            return error.server_error;
+            return self.failure();
         }
         if (p.body[0] != 0x00) return error.bad_packet;
     }
@@ -505,6 +530,8 @@ pub const Conn = struct {
     pub fn execute(self: *Conn, text: []const u8, args: []const db.Value) !db.Exec {
         var arena = mem.Arena.init(self.a);
         defer arena.deinit();
+        try self.wire.watch.begin();
+        defer self.wire.watch.off();
         var res = try self.query_params(text, db.texts(arena.allocator(), args, bool_text));
         defer res.deinit();
         return .{ .affected = res.affected_rows, .last_insert_id = res.last_insert_id as i64 };
@@ -520,12 +547,15 @@ pub const Conn = struct {
     pub fn cursor(self: *Conn, text: []const u8, args: []const db.Value) !Cursor {
         var arena = mem.Arena.init(self.a);
         defer arena.deinit();
+        try self.wire.watch.begin();
+        errdefer self.wire.watch.off();
         return self.stream_params(text, db.texts(arena.allocator(), args, bool_text));
     }
 
     /// 文本查询（COM_QUERY）
     /// 文本协议的查询。服务器回了好几个结果（CALL 存储过程）时给第一个、后面的读掉（要全部的用 query_all）
     pub fn query(self: *Conn, sql: []const u8) !Result {
+        self.wire.watch.off();
         self.w.clear();
         self.w.com_query(sql);
         try self.flush();
@@ -537,6 +567,7 @@ pub const Conn = struct {
 
     /// 同 query，但每个结果都要：CALL 存储过程的各个结果集、最后的 OK 都在里面（按顺序；用完各自 deinit 再 deinit 列表）
     pub fn query_all(self: *Conn, sql: []const u8) !List(Result) {
+        self.wire.watch.off();
         self.w.clear();
         self.w.com_query(sql);
         try self.flush();
@@ -560,7 +591,7 @@ pub const Conn = struct {
         if (first.body.len == 0) return error.bad_packet;
         if (first.body[0] == 0xff) {
             self.remember_error(first.body);
-            return error.server_error;
+            return self.failure();
         }
         if (first.body[0] == 0x00) { // OK：没有结果集
             const ok = try parse_ok(first.body);
@@ -591,7 +622,7 @@ pub const Conn = struct {
             if (rp.body.len == 0) return error.bad_packet;
             if (rp.body[0] == 0xff) {
                 self.remember_error(rp.body);
-                return error.server_error;
+                return self.failure();
             }
             if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
                 self.more = self.more_after(rp.body);
@@ -651,7 +682,7 @@ pub const Conn = struct {
             if (first.body.len == 0) return error.bad_packet;
             if (first.body[0] == 0xff) {
                 self.remember_error(first.body);
-                return error.server_error;
+                return self.failure();
             }
             if (first.body[0] == 0x00) {
                 self.more = ((try parse_ok(first.body)).status & server_more_results_exists) != 0;
@@ -669,7 +700,7 @@ pub const Conn = struct {
                 if (rp.body.len == 0) return error.bad_packet;
                 if (rp.body[0] == 0xff) {
                     self.remember_error(rp.body);
-                    return error.server_error;
+                    return self.failure();
                 }
                 if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
                     self.more = self.more_after(rp.body);
@@ -780,7 +811,7 @@ pub const Conn = struct {
         if (pp.body.len == 0) return error.bad_packet;
         if (pp.body[0] == 0xff) {
             self.remember_error(pp.body);
-            return error.server_error;
+            return self.failure();
         }
         var pr = Reader{ .b = pp.body };
         _ = try pr.int1();
@@ -869,7 +900,7 @@ pub const Conn = struct {
         if (first.body.len == 0) return error.bad_packet;
         if (first.body[0] == 0xff) {
             self.remember_error(first.body);
-            return error.server_error;
+            return self.failure();
         }
         if (first.body[0] == 0x00) {
             const ok = try parse_ok(first.body);
@@ -909,7 +940,7 @@ pub const Conn = struct {
             if (rp.body.len == 0) return error.bad_packet;
             if (rp.body[0] == 0xff) {
                 self.remember_error(rp.body);
-                return error.server_error;
+                return self.failure();
             }
             if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
                 self.more = self.more_after(rp.body);
