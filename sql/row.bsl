@@ -163,8 +163,12 @@ pub fn parse_text(T: type, cell: ?[]const u8) !T {
         return fmt.parse_float(T, s) catch return error.bad_value;
     } else if (comptime is_decimal(T)) {
         return decimal.parse(T, s) ?? return error.bad_value; // PG numeric、MySQL DECIMAL 的文本：精确
+    } else if (T == bytes.Uuid and s.len == 16) {
+        var u = bytes.Uuid.nil; // MySQL 的 BINARY(16)：原样的 16 个字节（文本的写法是 32 / 36 个字符，不会混）
+        mem.copy(u.bytes[0..], s);
+        return u;
     } else if (#has_method(T, "parse")) {
-        return T.parse(s) catch return error.bad_value; // Date、DateTime、Uuid 这类：文本有标准写法
+        return T.parse(s) catch return error.bad_value; // Date、DateTime、Uuid 这类：文本有标准写法（Uuid 大小写、带不带横线都认）
     } else {
         return s; // 文本 / 字节：指着驱动的缓冲，只到下一次读之前有效
     }
@@ -263,6 +267,10 @@ test "文本值转 Date / DateTime / Uuid（有 parse 的类型）" {
     try #expect(t.hour == 10 and t.offset == 0);
     const u = try parse_text(bytes.Uuid, "550e8400-e29b-41d4-a716-446655440000");
     try #expect(u.version() == 4);
+    try #expect(u.eq(try parse_text(bytes.Uuid, "550E8400-E29B-41D4-A716-446655440000"))); // 大写的文本
+    const raw = u.bytes;
+    try #expect(u.eq(try parse_text(bytes.Uuid, raw[0..]))); // BINARY(16)：16 个字节
+    try #expect(fails_uuid(parse_text(bytes.Uuid, "not-a-uuid")) and fails_uuid(parse_text(bytes.Uuid, raw[0..8])));
     const none = try parse_text(?time.Date, null);
     try #expect(none == null);
 }
@@ -288,4 +296,9 @@ test "decode：Row 不是结构体时读第 0 列" {
     try #expect((try decode(i64, &src)) == 42);
     const k = try decode_keyed(i64, []const u8, &src);
     try #expect(k.row == 42 and k.key == "x");
+}
+
+fn fails_uuid(r: $R) bool {
+    _ = r catch return true;
+    return false;
 }
