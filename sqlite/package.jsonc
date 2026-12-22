@@ -15,7 +15,8 @@
       "SQLITE_OMIT_DEPRECATED": "1",
       "SQLITE_OMIT_SHARED_CACHE": "1",
       "SQLITE_USE_ALLOCA": "1",
-      "SQLITE_ENABLE_COLUMN_METADATA": "1"
+      "SQLITE_ENABLE_COLUMN_METADATA": "1",
+      "SQLITE_ENABLE_MATH_FUNCTIONS": "1"   // sqrt / ln / log10 / pow / atan2 …（官方的命令行版也开着；ORM 把查询里的 #sqrt 这些翻成它们）
     },
     "modules": {
       "c": { "headers": ["sqlite3.h"], "strip_prefix": ["sqlite3_", "SQLITE_"] }
