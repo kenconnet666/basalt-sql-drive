@@ -8,6 +8,7 @@
   MySQL 的预处理协议不认所有语句（事务控制这类），上层（basalt-query 的事务）经它发；
 - `set_limit(Limit)`：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（wire.bsl）；到了叫数据库停下这一条，报 `error.timed_out` / `error.canceled`，
   连接照常能用；command 不受限制；
+- `error_message()`：最近一次失败时数据库自己的说明（下一条语句之前有效）——错误只有编号（`server_error`），细节在这里；
 - `ping()`、`close()`；
 - 常量 `returning`：插入后拿新行的主键要不要写 `INSERT … RETURNING`（PostgreSQL 是 true；SQLite、MySQL 看 `Exec.last_insert_id`）。
 参数是 value.bsl 的 `Value`，SQL 里的占位照各家的写法（`?` / `$1`）——渲染 SQL 是上层（basalt-query 的方言）的事，契约只管跑。
@@ -39,6 +40,7 @@ pub const Conn = interface {
     fn cursor(self: *Self, text: []const u8, args: []const Value) !Rows;
     fn command(self: *Self, text: []const u8) !void;
     fn set_limit(self: *Self, l: Limit) void;
+    fn error_message(self: *const Self) []const u8;
     fn ping(self: *Self) !void;
     fn close(self: *Self) void;
 };

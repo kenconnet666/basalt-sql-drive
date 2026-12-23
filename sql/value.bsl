@@ -94,7 +94,8 @@ pub fn value_of(v: $T) Value {
         if (v) |x| return value_of(x);
         return .null_;
     }
-    if (#has_decl(T, "DbType")) return if (k == .enum_ and !#has_method(T, "to_db")) value_of(v as T.DbType) else value_of(v.to_db());
+    if (#has_decl(T, "DbType"))
+        return if (k == .enum_ and !#has_method(T, "to_db")) value_of(v as T.DbType) else value_of(v.to_db());
     if (k == .int) return int_value(v);
     if (k == .float) return if (#bits(T) > 64) .{ .wide_float = v as f128 } else .{ .float = v as f64 };
     if (k == .bool) return .{ .boolean = v };

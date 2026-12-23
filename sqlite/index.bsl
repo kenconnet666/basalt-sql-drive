@@ -172,7 +172,7 @@ pub const Db = struct {
     }
 
     /// 最近一次出错的文字（SQLite 自己的说明）
-    pub fn message(self: *const Db) []const u8 {
+    pub fn error_message(self: *const Db) []const u8 {
         const m = c.errmsg(self.handle) ?? return "";
         return cstr.span(m);
     }
