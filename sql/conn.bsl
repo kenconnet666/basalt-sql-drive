@@ -8,7 +8,10 @@
   MySQL 的预处理协议不认所有语句（事务控制这类），上层（basalt-query 的事务）经它发；
 - `set_limit(Limit)`：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（wire.bsl）；到了叫数据库停下这一条，报 `error.timed_out` / `error.canceled`，
   连接照常能用；command 不受限制；
-- `error_message()`：最近一次失败时数据库自己的说明（下一条语句之前有效）——错误只有编号（`server_error`），细节在这里；
+- 语句被数据库拒绝时报的错误，三家一样（调用的人要分开处理的才单列，别的是各家自己的 `server_error` / `step_failed` 这类）：
+  `unique_violation`（唯一约束、主键重了）、`foreign_key_violation`（引用的行不在，或者还被别的行引用着）、`not_null_violation`、
+  `check_violation`、`deadlock`（和别的事务撞上、被回滚了：整个事务重来一遍）、`lock_timeout`（锁等太久了：过一会儿再试）；
+- `error_message()`：最近一次失败时数据库自己的说明（下一条语句之前有效）；它也附在错误上（std.diag 的 error_said、main 退出时打的那行）；
 - `ping()`、`close()`；
 - 常量 `returning`：插入后拿新行的主键要不要写 `INSERT … RETURNING`（PostgreSQL 是 true；SQLite、MySQL 看 `Exec.last_insert_id`）。
 参数是 value.bsl 的 `Value`，SQL 里的占位照各家的写法（`?` / `$1`）——渲染 SQL 是上层（basalt-query 的方言）的事，契约只管跑。

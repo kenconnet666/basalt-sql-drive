@@ -15,6 +15,7 @@ import std.tls;
 import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.fmt;
 import std.core.time;
+import std.diag;
 import std.crypto.{RsaPublicKey, encrypt_oaep, Sha1};
 import .protocol.{
     Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password
@@ -114,7 +115,7 @@ pub const Stream = struct {
         if (first.body.len == 0) return error.bad_packet;
         if (first.body[0] == 0xff) {
             c.remember_error(first.body);
-            return self.conn.failure();
+            try self.conn.failed();
         }
         if (first.body[0] == 0x00) {
             const ok = try parse_ok(first.body);
@@ -172,7 +173,7 @@ pub const Stream = struct {
             c.remember_error(rp.body);
             self.done = true;
             c.drop_failed(self.ex);
-            return self.conn.failure();
+            try self.conn.failed();
         }
         if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
             c.more = c.more_after(rp.body);
@@ -340,11 +341,22 @@ pub const Conn = struct {
         return if (self.secure) |t| t.reader().read(buf) else self.wire.read(buf);
     }
 
-    // 语句失败了报什么：是我们叫停的报为什么停，不然是 server_error（last_code、error_message 看细节）
-    fn failure(self: *Conn) anyerror {
+    // 语句失败了报什么：是我们叫停的报为什么停，违反约束、锁的几种分开报（sql/conn.bsl 的契约），别的是 server_error
+    // （last_code 是 MySQL 的错误编号）。服务器的说明附在错误上
+    fn failed(self: *Conn) !noreturn {
+        errdefer diag.error_about(self.error_message());
         const why = self.wire.watch.why;
         self.wire.watch.off();
-        return why ?? error.server_error;
+        if (why) |e| return e;
+        return switch (self.last_code) {
+            1062, 1586 => error.unique_violation,
+            1216, 1217, 1451, 1452 => error.foreign_key_violation,
+            1048, 1364 => error.not_null_violation, // 1364：没给值、列也没有默认值
+            3819 => error.check_violation,
+            1213 => error.deadlock,
+            1205 => error.lock_timeout,
+            else => error.server_error,
+        };
     }
 
     /// 统一契约：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（sql 包的 wire.bsl）
@@ -386,7 +398,7 @@ pub const Conn = struct {
         const first = try self.read_packet();
         if (first.body.len != 0 and first.body[0] == 0xff) {
             self.remember_error(first.body);
-            return self.failure();
+            try self.failed();
         }
         const h = try parse_handshake(first.body);
         self.connection_id = h.connection_id;
@@ -499,7 +511,7 @@ pub const Conn = struct {
             if (h == 0x00) return; // OK
             if (h == 0xff) {
                 self.remember_error(p.body);
-                return self.failure();
+                try self.failed();
             }
             if (h == 0xfe) { // AuthSwitchRequest：插件名\0 + 新的 nonce（末尾有个 0）
                 var r = Reader{ .b = p.body };
@@ -552,7 +564,7 @@ pub const Conn = struct {
         if (p.body.len == 0) return error.bad_packet;
         if (p.body[0] == 0xff) {
             self.remember_error(p.body);
-            return self.failure();
+            try self.failed();
         }
         if (p.body[0] != 0x00) return error.bad_packet;
     }
@@ -626,7 +638,7 @@ pub const Conn = struct {
         if (first.body.len == 0) return error.bad_packet;
         if (first.body[0] == 0xff) {
             self.remember_error(first.body);
-            return self.failure();
+            try self.failed();
         }
         if (first.body[0] == 0x00) { // OK：没有结果集
             const ok = try parse_ok(first.body);
@@ -657,7 +669,7 @@ pub const Conn = struct {
             if (rp.body.len == 0) return error.bad_packet;
             if (rp.body[0] == 0xff) {
                 self.remember_error(rp.body);
-                return self.failure();
+                try self.failed();
             }
             if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
                 self.more = self.more_after(rp.body);
@@ -723,7 +735,7 @@ pub const Conn = struct {
             if (first.body.len == 0) return error.bad_packet;
             if (first.body[0] == 0xff) {
                 self.remember_error(first.body);
-                return self.failure();
+                try self.failed();
             }
             if (first.body[0] == 0x00) {
                 self.more = ((try parse_ok(first.body)).status & server_more_results_exists) != 0;
@@ -741,7 +753,7 @@ pub const Conn = struct {
                 if (rp.body.len == 0) return error.bad_packet;
                 if (rp.body[0] == 0xff) {
                     self.remember_error(rp.body);
-                    return self.failure();
+                    try self.failed();
                 }
                 if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
                     self.more = self.more_after(rp.body);
@@ -857,7 +869,7 @@ pub const Conn = struct {
         if (pp.body.len == 0) return error.bad_packet;
         if (pp.body[0] == 0xff) {
             self.remember_error(pp.body);
-            return self.failure();
+            try self.failed();
         }
         var pr = Reader{ .b = pp.body };
         _ = try pr.int1();
@@ -950,7 +962,7 @@ pub const Conn = struct {
         if (first.body.len == 0) return error.bad_packet;
         if (first.body[0] == 0xff) {
             self.remember_error(first.body);
-            return self.failure();
+            try self.failed();
         }
         if (first.body[0] == 0x00) {
             const ok = try parse_ok(first.body);
@@ -990,7 +1002,7 @@ pub const Conn = struct {
             if (rp.body.len == 0) return error.bad_packet;
             if (rp.body[0] == 0xff) {
                 self.remember_error(rp.body);
-                return self.failure();
+                try self.failed();
             }
             if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) {
                 self.more = self.more_after(rp.body);

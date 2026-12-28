@@ -44,6 +44,22 @@ test "ping 和连接串：空查询回 ReadyForQuery，connect_url 查 localhost
     try #expect(r.get(0, 0).! == "basalt");
 }
 
+test "被拒绝的语句：违反哪种约束分开报（三个驱动一样）" {
+    var c = open() ?? return;
+    defer c.close();
+    try c.command("drop table if exists rejected_kids");
+    try c.command("drop table if exists rejected");
+    try c.command("create table rejected(id int primary key, name varchar(20) not null unique, n int check (n > 0))");
+    try c.command("create table rejected_kids(pid int, foreign key (pid) references rejected(id))");
+    try c.command("insert into rejected values (1, 'ada', 1)");
+    try #expect_error(error.unique_violation, c.command("insert into rejected values (2, 'ada', 1)"));
+    try #expect_error(error.not_null_violation, c.command("insert into rejected values (2, null, 1)"));
+    try #expect_error(error.check_violation, c.command("insert into rejected values (2, 'bob', 0)"));
+    try #expect_error(error.foreign_key_violation, c.command("insert into rejected_kids values (9)"));
+    try c.command("drop table rejected_kids");
+    try c.command("drop table rejected");
+}
+
 test "服务器的错误" {
     var c = open() ?? return;
     defer c.close();

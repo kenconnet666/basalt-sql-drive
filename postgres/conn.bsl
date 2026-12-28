@@ -15,6 +15,7 @@ import std.io;
 import std.tls;
 import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.fmt;
+import std.diag;
 import std.crypto.{random_bytes, Md5};
 import std.core.base64;
 import .protocol.{Writer, Reader, Message, frame, error_field};
@@ -164,7 +165,7 @@ pub const CopyOut = struct {
                 },
                 'Z' => {
                     self.done = true;
-                    if (self.failed) return self.conn.failure();
+                    if (self.failed) try self.conn.failed();
                     return null;
                 },
                 else => {}, // CopyDone
@@ -241,7 +242,7 @@ pub const Stream = struct {
                 if (!failed) self.conn.wire.watch.off();
                 if (failed) {
                     if (self.cached) |i| self.conn.forget(i);
-                    return self.conn.failure();
+                    try self.conn.failed();
                 }
                 return false;
             }
@@ -461,11 +462,22 @@ pub const Conn = struct {
         return if (self.secure) |t| t.reader().read(buf) else self.wire.read(buf);
     }
 
-    // 语句失败了报什么：是我们叫停的报为什么停，不然是 server_error（last_code、error_message 看细节）
-    fn failure(self: *Conn) anyerror {
+    // 语句失败了报什么：是我们叫停的报为什么停，违反约束、锁的几种分开报（sql/conn.bsl 的契约），别的是 server_error
+    // （last_code 是 SQLSTATE）。服务器的说明附在错误上
+    fn failed(self: *Conn) !noreturn {
+        errdefer diag.error_about(self.error_message());
         const why = self.wire.watch.why;
         self.wire.watch.off();
-        return why ?? error.server_error;
+        if (why) |e| return e;
+        return switch (self.last_code[0..]) {
+            "23505" => error.unique_violation,
+            "23503" => error.foreign_key_violation,
+            "23502" => error.not_null_violation,
+            "23514" => error.check_violation,
+            "40P01", "40001" => error.deadlock,
+            "55P03" => error.lock_timeout,
+            else => error.server_error,
+        };
     }
 
     /// 统一契约：之后的 execute / cursor 最多跑多久、看着哪个 Canceler（sql 包的 wire.bsl）
@@ -575,7 +587,7 @@ pub const Conn = struct {
                 'S', 'N' => {},
                 'E' => {
                     self.remember_error(m.body);
-                    return self.failure();
+                    try self.failed();
                 },
                 else => return error.unexpected_message,
             }
@@ -661,7 +673,7 @@ pub const Conn = struct {
                 },
                 'E' => {
                     self.remember_error(m.body);
-                    return self.failure();
+                    try self.failed();
                 },
                 else => {},
             }
@@ -680,7 +692,7 @@ pub const Conn = struct {
                 return;
             } else if (m.kind == 'E') {
                 self.remember_error(m.body);
-                return self.failure();
+                try self.failed();
             }
         }
     }
@@ -894,7 +906,7 @@ pub const Conn = struct {
             } else if (m.kind == 'G') { // COPY … FROM STDIN 走了 query：告诉服务器不发数据（不然它一直等），它回一个错
                 self.copy_fail("COPY FROM STDIN goes through copy_in") catch {};
             } else if (m.kind == 'Z') {
-                if (failed) return self.failure();
+                if (failed) try self.failed();
                 return res;
             }
         }
@@ -912,7 +924,7 @@ pub const Conn = struct {
                 'E' => {
                     self.remember_error(m.body);
                     try self.until_ready();
-                    return self.failure();
+                    try self.failed();
                 },
                 'Z' => return error.not_copy_in, // 不是 COPY … FROM STDIN
                 else => {},
@@ -931,7 +943,7 @@ pub const Conn = struct {
                 'E' => {
                     self.remember_error(m.body);
                     try self.until_ready();
-                    return self.failure();
+                    try self.failed();
                 },
                 'Z' => return error.not_copy_out, // 不是 COPY … TO STDOUT
                 else => {},
@@ -962,7 +974,7 @@ pub const Conn = struct {
                     failed = true;
                 },
                 'Z' => {
-                    if (failed) return self.failure();
+                    if (failed) try self.failed();
                     return n;
                 },
                 else => {},

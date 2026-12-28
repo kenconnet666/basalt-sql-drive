@@ -23,11 +23,12 @@ import std.core.mem;
 import std.core.fmt;
 import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.decimal;
+import std.diag;
 
 pub import .tx.{Tx, Mode};
 pub import .tx.begin as begin_tx;
 
-// 出错时的 error：open_failed、prepare_failed、bind_failed、step_failed、exec_failed、
+// 出错时的 error：违反约束、锁的几种见 sql/conn.bsl 的契约；别的是 open_failed、prepare_failed、bind_failed、step_failed、exec_failed、
 // type_mismatch（这一列的类型和 Row 的字段对不上）、out_of_range（值放不进目标类型）、out_of_memory
 
 // 语句缓存：每个连接最多缓存这么多条 prepare 好的语句（按 SQL 文本找，满了淘汰最久没用的）
@@ -176,14 +177,33 @@ pub const Db = struct {
         return cstr.span(m);
     }
 
+    // 语句失败了报什么：是我们叫停的报为什么停，违反约束、锁的几种分开报（sql/conn.bsl 的契约），别的是 other。SQLite 的说明附在错误上
+    fn failed(self: *Db, other: anyerror) !noreturn {
+        errdefer diag.error_about(self.error_message());
+        const code = c.extended_errcode(self.handle);
+        switch (code) {
+            c.CONSTRAINT_UNIQUE, c.CONSTRAINT_PRIMARYKEY, c.CONSTRAINT_ROWID => return error.unique_violation,
+            c.CONSTRAINT_FOREIGNKEY => return error.foreign_key_violation,
+            c.CONSTRAINT_NOTNULL => return error.not_null_violation,
+            c.CONSTRAINT_CHECK => return error.check_violation,
+            c.BUSY_SNAPSHOT => return error.deadlock, // 读过的数据别人改了：等也没用，从头来
+            else => {},
+        }
+        const kind = code & 0xff;
+        if (kind == c.BUSY or kind == c.LOCKED) return error.lock_timeout;
+        if (kind == c.INTERRUPT) return self.watch.why ?? other;
+        return other;
+    }
+
     /// 执行没有结果的语句（可以是用 ; 分开的几条）
     pub fn exec(self: *Db, sql: [:0]const u8) !void {
-        if (c.exec(self.handle, sql.ptr, null, null, null) != c.OK) return error.exec_failed;
+        if (c.exec(self.handle, sql.ptr, null, null, null) != c.OK) try self.failed(error.exec_failed);
     }
 
     pub fn prepare(self: *Db, sql: [:0]const u8) !Stmt {
         var st: ?*c.stmt = null;
-        if (c.prepare_v2(self.handle, sql.ptr, sql.len as i32, &st, null) != c.OK) return error.prepare_failed;
+        if (c.prepare_v2(self.handle, sql.ptr, sql.len as i32, &st, null) != c.OK)
+            try self.failed(error.prepare_failed);
         return .{ .handle = st, .db = self };
     }
 
@@ -216,7 +236,7 @@ pub const Db = struct {
         var st: ?*c.stmt = null;
         if (c.prepare_v2(self.handle, copy.ptr, copy.len as i32, &st, null) != c.OK) {
             cstr.free_z(mem.c_allocator(), copy);
-            return error.prepare_failed;
+            try self.failed(error.prepare_failed);
         }
         const sl = &self.slots[victim];
         if (sl.st != null) _ = c.finalize(sl.st);
@@ -229,7 +249,8 @@ pub const Db = struct {
         const copy = cstr.dupe_z(mem.c_allocator(), sql);
         defer cstr.free_z(mem.c_allocator(), copy);
         var st: ?*c.stmt = null;
-        if (c.prepare_v2(self.handle, copy.ptr, copy.len as i32, &st, null) != c.OK) return error.prepare_failed;
+        if (c.prepare_v2(self.handle, copy.ptr, copy.len as i32, &st, null) != c.OK)
+            try self.failed(error.prepare_failed);
         return .{ .st = .{ .handle = st, .db = self }, .slot = null };
     }
 
@@ -394,8 +415,8 @@ pub const Stmt = struct {
         self.reset();
         try self.bind_all(args);
         const rc = c.step(self.handle);
-        self.reset();
-        if (rc != c.DONE and rc != c.ROW) return error.step_failed;
+        defer self.reset();
+        if (rc != c.DONE and rc != c.ROW) try self.db.failed(error.step_failed);
     }
 
     /// 下一行；没有了是 false
@@ -403,8 +424,7 @@ pub const Stmt = struct {
         const rc = c.step(self.handle);
         if (rc == c.ROW) return true;
         if (rc == c.DONE) return false;
-        if (rc == c.INTERRUPT) return self.db.watch.why ?? error.step_failed;
-        return error.step_failed;
+        try self.db.failed(error.step_failed);
     }
 
     /// 下一行，按位置解码成 Row（字段顺序就是列顺序）；没有了是 null
