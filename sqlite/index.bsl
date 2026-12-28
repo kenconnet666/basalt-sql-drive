@@ -130,15 +130,14 @@ pub const Db = struct {
     clock: u64 = 0,
     watch: db.Watch = .{}, // 限时、取消（set_limit）
 
-    /// 用默认选项打开（busy_timeout 5 秒，别的不动）
-    pub fn open(path: [:0]const u8) !Db {
-        return open_with(path, .{});
-    }
-
-    /// 打开并按选项设好：busy_timeout（被别的连接锁住时等多久再报 busy）、外键、journal_mode、synchronous
-    pub fn open_with(path: [:0]const u8, opts: OpenOptions) !Db {
+    /// 打开（没有这个文件就建）：path 是文件，":memory:" 是只在内存里的。选项不写时 busy_timeout（被别的连接锁住时等多久再报 busy）
+    /// 是 5 秒，外键、journal_mode、synchronous 都是 SQLite 自己的默认
+    @also_called("open_with", "connect", "init")
+    pub fn open(path: []const u8, opts: OpenOptions = .{}) !Db {
+        const z = cstr.dupe_z(mem.c_allocator(), path);
+        defer cstr.free_z(mem.c_allocator(), z);
         var h: ?*c.sqlite3 = null;
-        if (c.open(path.ptr, &h) != c.OK) {
+        if (c.open(z.ptr, &h) != c.OK) {
             _ = c.close(h);
             return error.open_failed;
         }

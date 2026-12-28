@@ -9,10 +9,10 @@ fn scalar_i64(db: *Db, sql: [:0]const u8) !i64 {
 
 test "busy_timeout：写锁被别的连接占着，等不够久就报错、等得够久就成功；0 是马上报" {
     const path: [:0]const u8 = "basalt-out/open_test_busy.db";
-    var a = try Db.open_with(path, .{ .busy_timeout_ms = 50 });
+    var a = try Db.open(path, .{ .busy_timeout_ms = 50 });
     defer a.close();
     try a.exec("drop table if exists t; create table t(x integer)");
-    var b = try Db.open_with(path, .{ .busy_timeout_ms = 50 });
+    var b = try Db.open(path, .{ .busy_timeout_ms = 50 });
     defer b.close();
     var tx = try begin_tx(&a, .{ .mode = .immediate }); // a 拿着写锁
     defer tx.rollback();
@@ -31,11 +31,11 @@ fn write_fails(db: *Db) bool {
 }
 
 test "外键：foreign_keys = true 时违反外键的插入会被拒绝，默认不查" {
-    var off = try Db.open_with(":memory:", .{});
+    var off = try Db.open(":memory:", .{});
     defer off.close();
     try off.exec("create table p(id integer primary key); create table c(pid integer references p(id))");
     try off.exec("insert into c values (1)"); // 默认不查：插得进去
-    var on = try Db.open_with(":memory:", .{ .foreign_keys = true });
+    var on = try Db.open(":memory:", .{ .foreign_keys = true });
     defer on.close();
     try on.exec("create table p(id integer primary key); create table c(pid integer references p(id))");
     try #expect(fk_insert_fails(&on));
@@ -48,7 +48,7 @@ fn fk_insert_fails(db: *Db) bool {
 
 test "WAL：journal_mode = wal 设得上" {
     const path: [:0]const u8 = "basalt-out/open_test_wal.db";
-    var db = try Db.open_with(path, .{ .journal_mode = .wal });
+    var db = try Db.open(path, .{ .journal_mode = .wal });
     defer db.close();
     var q = try db.prepare("pragma journal_mode");
     defer q.finalize();
