@@ -19,13 +19,11 @@ pub fn main() !void {
     defer _ = c.finalize(st);
     var n: u32 = 0;
     io.print("rows:");
-    var count: u32 = 0;
     while (c.step(st) == c.ROW) : (n += 1) {
-        count += 1;
         const name = cstr.span(c.column_text(st, 0).! as [*:0]const u8);
         io.print($" {name}");
         if (c.column_type(st, 1) == c.NULL) io.print(" NULL") else io.print($" {c.column_int64(st, 1)}");
     }
-    _ = count;
     io.println("");
+    if (n != 2) return error.wrong_count;
 }
