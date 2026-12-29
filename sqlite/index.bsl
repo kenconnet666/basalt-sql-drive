@@ -74,6 +74,14 @@ pub const Cursor = struct {
         return self.lease.stmt().column(T, i);
     }
 
+    pub fn column_count(self: *Cursor) usize {
+        return self.lease.stmt().column_count();
+    }
+
+    pub fn column_name(self: *Cursor, i: usize) []const u8 {
+        return self.lease.stmt().column_name(i);
+    }
+
     pub fn deinit(self: *Cursor) void {
         self.lease.done();
         self.lease.st.db.unwatch();
@@ -438,9 +446,28 @@ pub const Stmt = struct {
         return db.decode(Row, self);
     }
 
-    /// 当前行第 i 列（从 0 数）读成 T；类型对不上是 type_mismatch
+    /// 结果有几列（没有结果行的语句是 0）
+    pub fn column_count(self: *const Stmt) usize {
+        return c.column_count(self.handle) as usize;
+    }
+
+    /// 第 i 列（从 0 数）叫什么：写了 as 的是别名；语句收尾以前有效
+    pub fn column_name(self: *const Stmt, i: usize) []const u8 {
+        return cstr.span(c.column_name(self.handle, i as i32) ?? return "");
+    }
+
+    /// 当前行第 i 列（从 0 数）读成 T；类型对不上是 type_mismatch。T 写 sql.Value 时是什么就给什么（列要到运行时才知道的语句）
     pub fn column(self: *Stmt, T: type, i: i32) !T {
         const kind = c.column_type(self.handle, i);
+        if (T == db.Value) {
+            if (kind == c.NULL) return .null_;
+            if (kind == c.INTEGER) return .{ .int = c.column_int64(self.handle, i) };
+            if (kind == c.FLOAT) return .{ .float = c.column_double(self.handle, i) };
+            const n = c.column_bytes(self.handle, i) as usize;
+            const p = c.column_blob(self.handle, i) ?? return if (kind == c.TEXT) .{ .text = "" } else .{ .bytes = "" };
+            const raw = (p as [*]const u8)[0..n];
+            return if (kind == c.TEXT) .{ .text = raw } else .{ .bytes = raw };
+        }
         if (#type_kind(T) == .optional) {
             if (kind == c.NULL) return null;
             return try self.column(#elem(T), i);

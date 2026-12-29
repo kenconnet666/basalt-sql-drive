@@ -157,3 +157,19 @@ test "限时、取消（set_limit）：跑着的语句停下，报 timed_out / c
     defer mem.free(testing.allocator(), one);
     try #expect(one[0] == 1);
 }
+
+test "列要到运行时才知道的语句：列名、是什么给什么" {
+    var db = try Db.open(":memory:");
+    defer db.close();
+    try db.exec("create table t(id integer primary key, name text, score real, data blob); insert into t values (1, 'ada', 1.5, x'00ff'), (2, null, 2, '')");
+    var rows = try db.cursor("select id, name as who, score, data, typeof(id) from t order by id", &.{});
+    defer rows.deinit();
+    try #expect(rows.column_count() == 5 and rows.column_name(1) == "who" and rows.column_name(4) == "typeof(id)");
+    try #expect(try rows.next());
+    try #expect((try rows.column(contract.Value, 0)).int == 1);
+    try #expect((try rows.column(contract.Value, 1)).text == "ada");
+    try #expect((try rows.column(contract.Value, 2)).float == 1.5);
+    try #expect((try rows.column(contract.Value, 3)).bytes == "\x00\xff");
+    try #expect(try rows.next());
+    try #expect((try rows.column(contract.Value, 1)) is .null_ and (try rows.column(contract.Value, 3)).text == "");
+}
