@@ -658,7 +658,7 @@ pub const Conn = struct {
                         var nonce: [24]u8 = undefined;
                         const enc = base64.encode(&nonce, &raw); // 可打印、不含逗号
                         scram = Scram.init(self.a, enc);
-                        self.w.sasl_initial("SCRAM-SHA-256", scram.!.first());
+                        self.w.sasl_initial("SCRAM-SHA-256", scram.first());
                         try self.flush();
                     } else if (kind == 11) { // SASLContinue
                         var s = &scram.!;
