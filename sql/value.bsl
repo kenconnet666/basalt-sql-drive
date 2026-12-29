@@ -12,6 +12,7 @@ import std.core.fmt;
 import std.core.json;
 import std.core.time;
 import std.core.bytes;
+import std.core.hex;
 import std.core.testing;
 import std.io;
 import .row.{parse_text};
@@ -191,7 +192,7 @@ pub fn hex_text(a: mem.Allocator, x: []const u8) []const u8 {
     const out = mem.alloc(a, u8, 2 + x.len * 2);
     out[0] = '\\';
     out[1] = 'x';
-    _ = bytes.hex.encode(out[2..], x);
+    _ = hex.encode(out[2..], x);
     return out;
 }
 

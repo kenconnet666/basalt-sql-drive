@@ -9,7 +9,7 @@ PostgreSQL 连接：TCP（std.io.net，阻塞或事件的 Io 都行）、启动�
 *//
 
 import std.core.collections.{List};
-import std.core.bytes;
+import std.core.hex;
 import std.core.mem;
 import std.io;
 import std.tls;
@@ -353,7 +353,7 @@ fn bytea_decode(out: []u8, v: []const u8) ![]const u8 {
         mem.copy(out[0..v.len], v);
         return out[0..v.len];
     }
-    return bytes.hex.decode(out, v[2..]) catch return error.bad_value;
+    return out[0..hex.decode(out, v[2..]) catch return error.bad_value];
 }
 
 const bool_text = db.BoolText{ .yes = "t", .no = "f", .hex_bytes = true };
