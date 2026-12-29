@@ -791,7 +791,7 @@ pub const Conn = struct {
                 cached = self.cache.items.len - 1;
                 parsed = true;
             }
-            const e = &self.cache.items[cached.!];
+            const e = &self.cache.items[cached];
             e.used = self.cache_clock;
             name = e.name;
         }
