@@ -10,8 +10,8 @@ sql：数据库驱动的统一抽象（这个仓库的另外三个包 sqlite / p
 只用一个数据库时直接用那个驱动自己的 API；跟数据库无关的代码（basalt-query 的 ORM、迁移）照契约写泛型（`where C: sql.Conn`）。
 *//
 
-pub import .conn.{Conn, Rows, Exec, all, one, exec};
-pub import .value.{Value, Big, BoolText, value_of, texts, own, Many, is_decimal, plain_utc, hex_text};
+pub import .conn.{Conn, Rows, Exec, Grid, all, one, exec, grid};
+pub import .value.{Value, Kind, Big, BoolText, value_of, value_in, texts, own, Many, is_decimal, plain_utc, hex_text};
 pub import .row.{
     decode, decode_owned, decode_keyed, decode_keyed_owned, decode_keyed2_owned, Keyed, Keyed2, read_column, parse_text
 };

@@ -9,9 +9,12 @@
 
 import std.core.mem;
 import std.core.fmt;
+import std.core.json;
 import std.core.time;
 import std.core.bytes;
 import std.core.testing;
+import std.io;
+import .row.{parse_text};
 
 pub const Value = union(enum) {
     null_: void,
@@ -27,7 +30,70 @@ pub const Value = union(enum) {
     uuid: bytes.Uuid,
     dec: d128, // 十进制（d64 / d128）：驱动按文本送（PG numeric、MySQL DECIMAL 精确；SQLite 存成文本）
     many: Many, // 一串值（ORM 的查询里 x in 切片）：渲染 SQL 时展开成几个占位符，驱动不收它
+
+    /// 给人看的写法：文字原样、NULL、数、日期照标准写法、二进制是 \x 加十六进制
+    pub fn format(self: Value, w: io.Writer) !void {
+        switch (self) {
+            .null_ => return w.write("NULL"),
+            .int => |x| return w.print($"{x}"),
+            .big => |x| return w.print($"{if (x.neg) "-" else ""}{x.mag}"),
+            .float => |x| return w.print($"{x}"),
+            .wide_float => |x| return w.print($"{x}"),
+            .text => |x| return w.write(x),
+            .bytes => |x| {
+                try w.write("\\x");
+                for b in x { try w.print($"{b:02x}"); }
+            },
+            .boolean => |x| return w.write(if (x) "true" else "false"),
+            .date => |x| return w.print($"{x}"),
+            .datetime => |x| return w.print($"{x}"),
+            .uuid => |x| return w.print($"{x}"),
+            .dec => |x| return w.print($"{x}"),
+            .many => |x| {
+                for i in [0..x.len) {
+                    if (i != 0) try w.write(", ");
+                    try x.get(i).format(w);
+                }
+            },
+        }
+    }
+
+    /// JSON 里：NULL 是 null，数、布尔是它们自己，别的是字符串（十进制、放不进 i64 的整数也是：JSON 的数装不下）
+    pub fn json_write(self: Value, w: io.Writer, opts: json.Options) !void {
+        switch (self) {
+            .null_ => return w.write("null"),
+            .int => |x| return json.write_with(w, x, opts),
+            .float => |x| return if (x - x == 0) json.write_with(w, x, opts) else w.print($"\"{x}\""),
+            .boolean => |x| return json.write_with(w, x, opts),
+            .text => |x| return json.write_string(w, x),
+            .bytes => |x| {
+                try w.write("\"\\\\x"); // JSON 里 \ 要写两个
+                for b in x { try w.print($"{b:02x}"); }
+                return w.write("\"");
+            },
+            else => return w.print($"\"{self}\""),
+        }
+    }
 };
+
+/// 结果里的一列是哪一类（驱动照数据库给的类型认）：不知道形状的结果读成 Value 用
+pub const Kind = enum { text, int, float, decimal, boolean, bytes, date, datetime, uuid };
+
+/// 文本协议的一个值照它那一列的类型读成 Value；读不进去的（范围外的日期、NaN 的 numeric）原样当文字
+pub fn value_in(kind: Kind, cell: ?[]const u8) Value {
+    const s = cell ?? return .null_;
+    return switch (kind) {
+        .text => .{ .text = s },
+        .bytes => .{ .bytes = s },
+        .int => if (parse_text(i128, s)) |x| int_value(x) else |_| .{ .text = s },
+        .float => if (parse_text(f64, s)) |x| .{ .float = x } else |_| .{ .text = s },
+        .decimal => if (parse_text(d128, s)) |x| .{ .dec = x } else |_| .{ .text = s },
+        .boolean => if (parse_text(bool, s)) |x| .{ .boolean = x } else |_| .{ .text = s },
+        .date => if (parse_text(time.Date, s)) |x| .{ .date = x } else |_| .{ .text = s },
+        .datetime => if (parse_text(time.DateTime, s)) |x| .{ .datetime = x } else |_| .{ .text = s },
+        .uuid => if (parse_text(bytes.Uuid, s)) |x| .{ .uuid = x } else |_| .{ .text = s },
+    };
+}
 
 /// 宽整数：绝对值和符号。内联存（不分配）：编译器生成的 param(v) 手里没有分配器；256 位已经超过 MySQL DECIMAL 的上限（65 位十进制）
 pub const Big = struct {

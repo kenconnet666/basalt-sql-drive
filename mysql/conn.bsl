@@ -53,6 +53,7 @@ pub const Result = struct {
     ncols: usize = 0,
     names: List([]const u8),
     cells: List(?[]const u8),
+    kinds: List(db.Kind), // 各列的类型
     affected_rows: u64 = 0,
     last_insert_id: u64 = 0,
 
@@ -61,6 +62,7 @@ pub const Result = struct {
         for c in self.cells.items { if (c) |v| mem.free(self.a, v); }
         self.names.deinit();
         self.cells.deinit();
+        self.kinds.deinit();
     }
 
     pub fn rows(self: *const Result) usize {
@@ -89,9 +91,25 @@ const RowRef = struct {
     row: usize,
 
     pub fn column(self: *const RowRef, T: type, i: i32) !T {
-        return db.parse_text(T, self.res.get(self.row, i as usize));
+        const cell = self.res.get(self.row, i as usize);
+        if (T != db.Value) return db.parse_text(T, cell);
+        const k = i as usize;
+        return db.value_in(if (k < self.res.kinds.items.len) self.res.kinds.items[k] else .text, cell);
     }
 };
+
+// 列定义里的类型号（enum_field_types）→ 哪一类。文字和二进制是同一批类型号，靠字符集分（63 是 binary）；TIME、JSON、BIT 当文字
+fn kind_of(ty: u8, charset: u16) db.Kind {
+    return switch (ty) {
+        1, 2, 3, 8, 9, 13 => .int,
+        4, 5 => .float,
+        0, 246 => .decimal,
+        10 => .date,
+        7, 12 => .datetime,
+        15, in [249..254] => if (charset == 63) .bytes else .text,
+        else => .text,
+    };
+}
 
 // 参数到这么大就走 COM_STMT_SEND_LONG_DATA，一块也是这么大
 const long_data_min: usize = 1 << 20;
@@ -104,6 +122,8 @@ pub const Stream = struct {
     ex: Conn.Executed,
     types: List(u8),
     unsigned: List(bool),
+    kinds: List(db.Kind), // 各列是哪一类：读成 sql.Value 用
+    names: List(u8), // 列名，一个接一个、0 隔开
     cells: List(?[]const u8),
     ncols: usize = 0,
     affected: u64 = 0, // 没有结果集的语句：OK 包里的影响行数
@@ -131,11 +151,16 @@ pub const Stream = struct {
             _ = i;
             const cp = try c.read_packet();
             var cr = Reader{ .b = cp.body };
-            for k in [0..6) { _ = k; _ = try cr.lenenc_str(); } // catalog、schema、table、org_table、name、org_name
+            for _ in [0..4) { _ = try cr.lenenc_str(); } // catalog、schema、table、org_table
+            self.names.append_slice((try cr.lenenc_str()) ?? "");
+            self.names.push(0);
+            _ = try cr.lenenc_str(); // org_name
             _ = try cr.lenenc(); // 固定部分的长度
-            _ = try cr.int2(); // 字符集
+            const charset = try cr.int2();
             _ = try cr.int4(); // 列长
-            self.types.push(try cr.int1());
+            const ty = try cr.int1();
+            self.types.push(ty);
+            self.kinds.push(kind_of(ty, charset));
             self.unsigned.push(((try cr.int2()) & 0x20) != 0);
         }
         if ((c.caps & client_deprecate_eof) == 0) _ = try c.read_packet();
@@ -198,7 +223,22 @@ pub const Stream = struct {
 
     pub fn column(self: *const Stream, T: type, i: i32) !T {
         const k = i as usize;
-        return db.parse_text(T, if (k < self.cells.items.len) self.cells.items[k] else null);
+        const cell = if (k < self.cells.items.len) self.cells.items[k] else null;
+        if (T == db.Value) return db.value_in(if (k < self.kinds.items.len) self.kinds.items[k] else .text, cell);
+        return db.parse_text(T, cell);
+    }
+
+    /// 有几列
+    pub fn column_count(self: *const Stream) usize {
+        return self.kinds.items.len;
+    }
+
+    /// 第 i 列的名字（deinit 前有效）
+    pub fn column_name(self: *const Stream, i: usize) []const u8 {
+        var it = (self.names.items as []const u8).split("\0");
+        var k: usize = 0;
+        while (it.next()) |name| : (k += 1) { if (k == i) return name; }
+        return "";
     }
 
     fn free_lists(self: *Stream) void {
@@ -206,6 +246,8 @@ pub const Stream = struct {
         self.cells.deinit();
         self.types.deinit();
         self.unsigned.deinit();
+        self.kinds.deinit();
+        self.names.deinit();
     }
 
     pub fn deinit(self: *Stream) void {
@@ -631,7 +673,8 @@ pub const Conn = struct {
         var res = Result{
             .a = self.a,
             .names = List([]const u8).init(self.a),
-            .cells = List(?[]const u8).init(self.a)
+            .cells = List(?[]const u8).init(self.a),
+            .kinds = List(db.Kind).init(self.a)
         };
         errdefer res.deinit();
         const first = try self.read_packet();
@@ -661,6 +704,11 @@ pub const Conn = struct {
             _ = try cr.lenenc_str(); // org_table
             const name = (try cr.lenenc_str()) ?? "";
             res.names.push(mem.dupe(self.a, u8, name));
+            _ = try cr.lenenc_str(); // org_name
+            _ = try cr.lenenc(); // 固定部分的长度
+            const charset = try cr.int2();
+            _ = try cr.int4(); // 列长
+            res.kinds.push(kind_of(try cr.int1(), charset));
         }
         if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet(); // 列后的 EOF
         // 行：每行一个包，每个值是 lenenc 字符串（NULL 是 0xfb）；0xfe 开头的短包是结束（EOF / OK）
@@ -706,6 +754,8 @@ pub const Conn = struct {
             .ex = ex,
             .types = List(u8).init(self.a),
             .unsigned = List(bool).init(self.a),
+            .kinds = List(db.Kind).init(self.a),
+            .names = List(u8).init(self.a),
             .cells = List(?[]const u8).init(self.a)
         };
         errdefer st.free_lists();
@@ -955,7 +1005,8 @@ pub const Conn = struct {
         var res = Result{
             .a = self.a,
             .names = List([]const u8).init(self.a),
-            .cells = List(?[]const u8).init(self.a)
+            .cells = List(?[]const u8).init(self.a),
+            .kinds = List(db.Kind).init(self.a)
         };
         errdefer res.deinit();
         const first = try self.read_packet();
@@ -989,9 +1040,11 @@ pub const Conn = struct {
             const name = (try cr.lenenc_str()) ?? "";
             _ = try cr.lenenc_str(); // org_name
             _ = try cr.lenenc(); // 固定部分的长度（0x0c）
-            _ = try cr.int2(); // 字符集
+            const charset = try cr.int2();
             _ = try cr.int4(); // 列长
-            types.push(try cr.int1());
+            const ty = try cr.int1();
+            types.push(ty);
+            res.kinds.push(kind_of(ty, charset));
             const flags = try cr.int2();
             unsigned.push((flags & 0x20) != 0);
             res.names.push(mem.dupe(self.a, u8, name));

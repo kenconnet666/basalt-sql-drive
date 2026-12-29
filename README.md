@@ -25,6 +25,14 @@ fn names(a: mem.Allocator, conn: *$C) ![][]const u8 where C: sql.Conn {
 }
 ```
 
+不知道结果长什么样时（查询工具、导出、给模型看的）用 `sql.grid`：列名和一行行的 `sql.Value`，各列照数据库的类型是哪一种值，能直接打印、写成 JSON；
+流着读的自己 `rows.column(sql.Value, i)`、`rows.column_name(i)`：
+
+```zig
+const g = try sql.grid(a, conn, "select * from users", &.{}, 100);   // 最多 100 行，g.more 是后面还有
+for row in g.rows { for v in row { io.print($"{v}\t"); } io.println(""); }
+```
+
 设计在 [docs/design.md](docs/design.md)；各驱动的进度在 `sqlite/docs/plan.md`、`postgres/docs/plan.md`、`mysql/docs/plan.md`。
 三个驱动原来各是一个仓库（basalt-sqlite / basalt-postgres / basalt-mysql），历史经 `git subtree` 并进来了。
 

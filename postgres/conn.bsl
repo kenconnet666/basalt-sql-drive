@@ -47,6 +47,7 @@ pub const Result = struct {
     ncols: usize = 0,
     names: List([]const u8),
     cells: List(?[]const u8),
+    kinds: List(db.Kind), // 各列的类型
     tag: []const u8 = "", // CommandComplete 的命令标签，如 "SELECT 1"
 
     pub fn deinit(self: *Result) void {
@@ -55,6 +56,7 @@ pub const Result = struct {
         if (self.tag.len != 0) mem.free(self.a, self.tag);
         self.names.deinit();
         self.cells.deinit();
+        self.kinds.deinit();
     }
 
     pub fn rows(self: *const Result) usize {
@@ -88,7 +90,8 @@ const RowRef = struct {
     row: usize,
 
     pub fn column(self: *const RowRef, T: type, i: i32) !T {
-        return db.parse_text(T, self.res.get(self.row, i as usize));
+        const cell = self.res.get(self.row, i as usize);
+        return if (T == db.Value) db.value_in(self.res.kinds.items[i as usize], cell) else db.parse_text(T, cell);
     }
 };
 
@@ -199,7 +202,8 @@ pub const Stream = struct {
     conn: *Conn,
     cached: ?usize,
     cells: List(?[]const u8),
-    bin: List(bool), // 哪几列是 bytea（RowDescription 里的类型）：读到的 \x 十六进制解成字节
+    kinds: List(db.Kind), // 各列的类型（RowDescription）：bytea 的读到 \x 十六进制解成字节
+    head: []u8 = &.{}, // RowDescription 的一份：列名从里面取
     buf: []u8 = &.{}, // 当前行 bytea 列解出来的字节（下一次 next 前有效）
     affected: u64 = 0, // 读完以后：命令标签里的行数（SELECT 是行数）
     done: bool = false,
@@ -220,15 +224,17 @@ pub const Stream = struct {
                 }
                 try self.unhex();
                 return true;
-            } else if (m.kind == 'T') { // RowDescription：记下 bytea 列
-                self.bin.clear();
+            } else if (m.kind == 'T') { // RowDescription：记下各列的类型
+                self.kinds.clear();
+                self.drop_head();
+                self.head = mem.dupe(self.conn.a, u8, m.body);
                 var r = Reader{ .b = m.body };
                 const n = try r.int16();
                 for i in [0..n) {
                     _ = i;
                     _ = try r.cstr();
                     _ = try r.take(6); // 表 oid、列号
-                    self.bin.push(try r.int32() == bytea_oid);
+                    self.kinds.push(kind_of(try r.int32()));
                     _ = try r.take(8); // 长度、修饰、格式
                 }
             } else if (m.kind == 'C') {
@@ -251,14 +257,37 @@ pub const Stream = struct {
 
     pub fn column(self: *const Stream, T: type, i: i32) !T {
         const k = i as usize;
-        return db.parse_text(T, if (k < self.cells.items.len) self.cells.items[k] else null);
+        const cell = if (k < self.cells.items.len) self.cells.items[k] else null;
+        if (T == db.Value) return db.value_in(if (k < self.kinds.items.len) self.kinds.items[k] else .text, cell);
+        return db.parse_text(T, cell);
+    }
+
+    /// 有几列（第一次 next 以后有）
+    pub fn column_count(self: *const Stream) usize {
+        return self.kinds.items.len;
+    }
+
+    /// 第 i 列的名字（deinit 前有效）
+    pub fn column_name(self: *const Stream, i: usize) []const u8 {
+        if (i >= self.kinds.items.len) return "";
+        var r = Reader{ .b = self.head[2..] };
+        for _ in [0..i) {
+            _ = r.cstr() catch return "";
+            _ = r.take(18) catch return "";
+        }
+        return r.cstr() catch "";
+    }
+
+    fn drop_head(self: *Stream) void {
+        if (self.head.len != 0) mem.free(self.conn.a, self.head);
+        self.head = &.{};
     }
 
     // 当前行的 bytea 列：\x 十六进制解进 buf（一次分够，几列的切片都指着它）
     fn unhex(self: *Stream) !void {
         var total: usize = 0;
-        for b, i in self.bin.items, [0..) {
-            if (b and i < self.cells.items.len) {
+        for k, i in self.kinds.items, [0..) {
+            if (k == .bytes and i < self.cells.items.len) {
                 if (self.cells.items[i]) |v| total += bytea_len(v);
             }
         }
@@ -269,8 +298,8 @@ pub const Stream = struct {
             self.buf = mem.alloc(a, u8, total);
         }
         var at: usize = 0;
-        for b, i in self.bin.items, [0..) {
-            if (!b or i >= self.cells.items.len) continue;
+        for k, i in self.kinds.items, [0..) {
+            if (k != .bytes or i >= self.cells.items.len) continue;
             const v = self.cells.items[i] ?? continue;
             const out = try bytea_decode(self.buf[at..], v);
             self.cells.items[i] = out;
@@ -283,7 +312,8 @@ pub const Stream = struct {
             _ = self.next() catch break;
         }
         self.cells.deinit();
-        self.bin.deinit();
+        self.kinds.deinit();
+        self.drop_head();
         if (self.buf.len != 0) mem.free(self.conn.a, self.buf);
     }
 };
@@ -291,6 +321,21 @@ pub const Stream = struct {
 pub const Cursor = Stream;
 
 const bytea_oid: u32 = 17;
+
+// 类型的 oid（pg_type.dat，内建类型的编号固定）→ 哪一类；没列的都当文字
+fn kind_of(oid: u32) db.Kind {
+    return switch (oid) {
+        bytea_oid => .bytes,
+        16 => .boolean,
+        20, 21, 23, 26 => .int, // int8、int2、int4、oid
+        700, 701 => .float,
+        1700 => .decimal,
+        1082 => .date,
+        1114, 1184 => .datetime, // timestamp、timestamptz
+        2950 => .uuid,
+        else => .text,
+    };
+}
 
 // bytea 的文本是不是默认的 hex 写法（\x0a1b…）；不是的（bytea_output = escape）原样当字节
 fn is_hex_bytea(v: []const u8) bool {
@@ -757,7 +802,7 @@ pub const Conn = struct {
             .conn = self,
             .cached = cached,
             .cells = List(?[]const u8).init(self.a),
-            .bin = List(bool).init(self.a)
+            .kinds = List(db.Kind).init(self.a)
         };
     }
 
@@ -857,10 +902,9 @@ pub const Conn = struct {
         var res = Result{
             .a = self.a,
             .names = List([]const u8).init(self.a),
-            .cells = List(?[]const u8).init(self.a)
+            .cells = List(?[]const u8).init(self.a),
+            .kinds = List(db.Kind).init(self.a)
         };
-        var bin = List(bool).init(self.a); // 哪几列是 bytea
-        defer bin.deinit();
         errdefer res.deinit();
         var failed = false;
         while (true) {
@@ -869,12 +913,12 @@ pub const Conn = struct {
                 var r = Reader{ .b = m.body };
                 const n = try r.int16();
                 res.ncols = n as usize;
-                bin.clear();
+                res.kinds.clear();
                 for i in [0..n) {
                     _ = i;
                     const name = try r.cstr();
                     _ = try r.take(6); // 表 oid、列号
-                    bin.push(try r.int32() == bytea_oid);
+                    res.kinds.push(kind_of(try r.int32()));
                     _ = try r.take(8); // 长度、修饰、格式
                     res.names.push(mem.dupe(self.a, u8, name));
                 }
@@ -886,7 +930,7 @@ pub const Conn = struct {
                         res.cells.push(null);
                         continue;
                     };
-                    if (i < bin.items.len and bin.items[i]) { // bytea：\x 十六进制解成字节
+                    if (i < res.kinds.items.len and res.kinds.items[i] == .bytes) { // bytea：\x 十六进制解成字节
                         const out = mem.alloc(self.a, u8, bytea_len(v));
                         res.cells.push(bytea_decode(out, v) catch {
                             mem.free(self.a, out);

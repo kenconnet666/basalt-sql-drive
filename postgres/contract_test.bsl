@@ -1,5 +1,6 @@
 // 统一契约（sql.Conn）：sql 包照契约写的泛型用法按这个驱动展开（连 WSL 里的测试容器，没有就跳过；表名带 contract_ 前缀，不和别的测试抢）
 
+import std.core.collections.{List};
 import std.core.mem;
 import std.core.testing;
 import std.io;
@@ -47,4 +48,29 @@ test "统一契约：exec、all、one（NULL、影响行数、新行 id、ping�
     }) catch return;
     defer conn.close();
     try roundtrip(arena.allocator(), &conn);
+}
+
+test "grid：各列照数据库的类型是哪一种值；列名" {
+    var arena = mem.Arena.init(testing.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{
+        .user = "basalt",
+        .password = "basalt",
+        .database = "basalt"
+    }) catch return;
+    defer conn.close();
+    const g = try sql.grid(
+        a,
+        &conn,
+        "select 7::int8 as n, 1.5::float8 as f, 2.50::numeric as d, true as b, 'hi' as t, '\\x0102'::bytea as x, date '2026-12-29' as day, null as none",
+        &.{},
+        10
+    );
+    try #expect(g.names.len == g.rows[0].len and g.names[0] == "n" and g.names[^1] == "none" and !g.more);
+    var out = List(u8).init(a);
+    for v in g.rows[0] { out.print($"{#tag_name(v)}={v} "); }
+    try #expect(out.items == "int=7 float=1.5 dec=2.50 boolean=true text=hi bytes=\\x0102 date=2026-12-29 null_=NULL ");
+    const none = try sql.grid(a, &conn, "select 1 as a, 2 as b where 1 = 0", &.{}, 3);
+    try #expect(none.names.len == 2 and none.names[1] == "b" and none.rows.len == 0);
 }

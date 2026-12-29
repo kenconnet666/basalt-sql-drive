@@ -152,6 +152,7 @@ pub fn decode_keyed(Row: type, Key: type, src: $S) !Keyed(Row, Key) {
 
 /// 文本协议的一个值转成 T；cell 是 null 表示 NULL
 pub fn parse_text(T: type, cell: ?[]const u8) !T {
+    if (T == Value) return value_in(.text, cell); // 不知道这一列的类型：文字（驱动知道的自己 value_in）
     if (#type_kind(T) == .optional) {
         const s = cell ?? return null;
         return try parse_text(#elem(T), s);
