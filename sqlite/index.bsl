@@ -23,7 +23,7 @@ import std.core.mem;
 import std.core.fmt;
 import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.decimal;
-import std.core.time.{Instant};
+import std.core.time.{DateTime, Instant};
 import std.diag;
 import std.io;
 
@@ -429,9 +429,11 @@ pub const Stmt = struct {
             const text = fmt.buf_print(&buf, $"{v}") catch return error.bind_failed;
             rc = bind_copy(self.handle, i, text);
         } else if (#has_method(T, "parse")) {
-            // Date / DateTime / Uuid：写成 ISO 文本（SQLite 没有这些类型，文本排序就是时间顺序）
+            // Date / DateTime / Uuid：写成 ISO 文本（SQLite 没有这些类型，文本排序就是时间顺序）。
+            // 时刻写到秒：小数秒的 54.5Z 按文字排在 54Z 前面，同一秒里比大小就错了
             var buf: [64]u8 = undefined;
-            const text = fmt.buf_print(&buf, $"{v}") catch return error.bind_failed;
+            const x = if (comptime T == DateTime) DateTime.from_unix(v.to_unix(), v.offset) else v;
+            const text = fmt.buf_print(&buf, $"{x}") catch return error.bind_failed;
             rc = bind_copy(self.handle, i, text);
         } else {
             // 文本 / 字节：交给 SQLite 复制（自己在 SQLite 的分配器里拷一份，用 sqlite3_free 释放，效果同 SQLITE_TRANSIENT）
