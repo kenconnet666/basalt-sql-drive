@@ -1,6 +1,6 @@
 // open 的选项：busy_timeout / 外键 / WAL；用临时文件里的真库（:memory: 没有"别的连接"）
 import std.core.testing;
-import std.core.time.{Instant};
+import std.core.time.{DateTime, Instant};
 import std.diag;
 import std.io;
 
@@ -105,4 +105,19 @@ test "等锁时事件循环照走：拿着写锁的是同一个循环上的另�
         try late.join();
         try #expect(began.elapsed().ms() < 4000);
     });
+}
+
+test "时刻写成 UTC：同一刻换个时区写也相等" {
+    var db = try Db.open(":memory:", .{});
+    defer db.close();
+    try db.exec("create table t(at text)");
+    const at = DateTime.from_unix(1772600767);
+    var put = try db.prepare("insert into t values (?)");
+    defer put.finalize();
+    try put.bind(1, at.in_offset(8 * 3600));
+    _ = try put.step();
+    var got = try db.prepare("select at from t where at = ?");
+    defer got.finalize();
+    try got.bind(1, at);
+    try #expect((try got.step()) and (try got.row(DateTime)).to_unix() == at.to_unix());
 }

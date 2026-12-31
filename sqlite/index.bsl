@@ -430,9 +430,9 @@ pub const Stmt = struct {
             rc = bind_copy(self.handle, i, text);
         } else if (#has_method(T, "parse")) {
             // Date / DateTime / Uuid：写成 ISO 文本（SQLite 没有这些类型，文本排序就是时间顺序）。
-            // 时刻写到秒：小数秒的 54.5Z 按文字排在 54Z 前面，同一秒里比大小就错了
+            // 时刻换成 UTC、写到秒：…+08:00 和 …Z 按文字比既不相等、先后也不对；小数秒的 54.5Z 按文字排在 54Z 前面
             var buf: [64]u8 = undefined;
-            const x = if (comptime T == DateTime) DateTime.from_unix(v.to_unix(), v.offset) else v;
+            const x = if (comptime T == DateTime) DateTime.from_unix(v.to_unix()) else v;
             const text = fmt.buf_print(&buf, $"{x}") catch return error.bind_failed;
             rc = bind_copy(self.handle, i, text);
         } else {

@@ -23,14 +23,20 @@ import std.core.bytes;
 
 /// 按位置把当前一行解码成 Row（Row 不是结构体时是一列的结果，读第 0 列）。带 `is_nested` 声明的字段（查询里嵌套投影的占位，basalt-query 的 Nested）不占列：留着默认值，由后面的子查询填
 pub fn decode(Row: type, src: $S) !Row {
-    if (#type_kind(Row) != .struct_) return read_column(Row, src, 0); // 一列的结果（select p.name、聚合）：行类型就是那一列的类型
+    if (comptime !is_row(Row)) return read_column(Row, src, 0); // 一列的结果（select p.name、聚合）：行类型就是那一列的类型
     var i: i32 = 0;
     return fill(Row, src, &i, undefined, false);
 }
 
+/// 结果行是一列一个字段的结构体，还是就一个值：日期、时刻、UUID、自己带 DbType 的类型也是结构体，但在库里是一列
+pub fn is_row(T: type) bool {
+    if (#type_kind(T) != .struct_ or T == time.Date or T == time.DateTime or T == bytes.Uuid) return false;
+    return !#has_decl(T, "DbType");
+}
+
 /// 同 decode，文本（`[]const u8`、`[]u8` 和它们的可选）拷进 a：结果在游标往下走以后还有效
 pub fn decode_owned(a: mem.Allocator, Row: type, src: $S) !Row {
-    if (#type_kind(Row) != .struct_) return read_owned(a, Row, src, 0);
+    if (comptime !is_row(Row)) return read_owned(a, Row, src, 0);
     var i: i32 = 0;
     return fill(Row, src, &i, a, true);
 }
@@ -68,7 +74,7 @@ fn width(Row: type) i32 {
 
 /// 同 decode_keyed，文本拷进 a
 pub fn decode_keyed_owned(a: mem.Allocator, Row: type, Key: type, src: $S) !Keyed(Row, Key) {
-    const n: i32 = if (#type_kind(Row) != .struct_) 1 else width(Row);
+    const n: i32 = if (comptime !is_row(Row)) 1 else width(Row);
     const row = try decode_owned(a, Row, src);
     const key = try read_owned(a, Key, src, n);
     return .{ .row = row, .key = key };
@@ -81,7 +87,7 @@ pub fn Keyed2(Row: type, Key: type, Own: type) type {
 
 /// 同 decode_keyed_owned，键后面再读一列 Own
 pub fn decode_keyed2_owned(a: mem.Allocator, Row: type, Key: type, Own: type, src: $S) !Keyed2(Row, Key, Own) {
-    const n: i32 = if (#type_kind(Row) != .struct_) 1 else width(Row);
+    const n: i32 = if (comptime !is_row(Row)) 1 else width(Row);
     const row = try decode_owned(a, Row, src);
     const key = try read_owned(a, Key, src, n);
     const own = try read_owned(a, Own, src, n + 1);
@@ -144,7 +150,7 @@ pub fn Keyed(Row: type, Key: type) type {
 
 /// 同 decode，再把紧接着的一列（不算嵌套占位）读成 Key
 pub fn decode_keyed(Row: type, Key: type, src: $S) !Keyed(Row, Key) {
-    const n: i32 = if (#type_kind(Row) != .struct_) 1 else width(Row);
+    const n: i32 = if (comptime !is_row(Row)) 1 else width(Row);
     const row = try decode(Row, src);
     const key = try read_column(Key, src, n);
     return .{ .row = row, .key = key };
