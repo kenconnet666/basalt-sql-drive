@@ -23,7 +23,9 @@ import std.core.mem;
 import std.core.fmt;
 import sql as db; // 统一抽象（契约、参数值、行解码）：本包里照旧叫 db
 import std.core.decimal;
+import std.core.time.{Instant};
 import std.diag;
+import std.io;
 
 pub import .tx.{Tx, Mode};
 pub import .tx.begin as begin_tx;
@@ -122,6 +124,30 @@ fn on_progress(p: ?*anyopaque) i32 {
     return if (w.due()) 1 else 0;
 }
 
+// 等别的连接放锁。SQLite 自带的 busy_timeout 是让线程睡：在事件循环里整个循环跟着停住，拿着锁的那个（同一个循环上的另一个
+// 协程）没有机会提交，等满时限再报错。协程有自己的栈，在 SQLite 的回调里让出去就行（io.current()：不在循环里的照旧睡线程）
+const LockWait = struct {
+    limit_ms: u32,
+    since: Instant = undefined,
+    waiting: bool = false, // 正停在 SQLite 里面：这时别的协程不能碰这个连接
+    canceled: bool = false,
+};
+
+fn on_busy(p: ?*anyopaque, count: i32) i32 {
+    const w = p.! as *LockWait;
+    if (count == 0) w.since = .now();
+    const gone = w.since.elapsed().ms();
+    if (gone >= w.limit_ms) return 0;
+    w.waiting = true;
+    defer w.waiting = false;
+    const pause = #min(w.limit_ms - gone, if (count < 4) (1 as u64) << (count as u32) else 20);
+    io.current().sleep(.from_ms(pause)) catch {
+        w.canceled = true;
+        return 0;
+    };
+    return 1;
+}
+
 pub const JournalMode = enum { default, wal, delete, memory };
 pub const Synchronous = enum { default, off, normal, full };
 
@@ -138,6 +164,7 @@ pub const Db = struct {
     slots: [cache_size]Slot = #zero([cache_size]Slot),
     clock: u64 = 0,
     watch: db.Watch = .{}, // 限时、取消（set_limit）
+    lock_wait: *LockWait, // SQLite 拿着它的地址，Db 自己能挪
 
     /// 打开（没有这个文件就建）：path 是文件，":memory:" 是只在内存里的。选项不写时 busy_timeout（被别的连接锁住时等多久再报 busy）
     /// 是 5 秒，外键、journal_mode、synchronous 都是 SQLite 自己的默认
@@ -150,9 +177,11 @@ pub const Db = struct {
             _ = c.close(h);
             return error.open_failed;
         }
-        var conn = Db{ .handle = h };
+        const w = mem.create(mem.c_allocator(), LockWait);
+        w.* = .{ .limit_ms = opts.busy_timeout_ms };
+        var conn = Db{ .handle = h, .lock_wait = w };
         errdefer conn.close();
-        if (c.busy_timeout(h, opts.busy_timeout_ms as i32) != c.OK) return error.open_failed;
+        if (c.busy_handler(h, on_busy, w) != c.OK) return error.open_failed;
         if (opts.foreign_keys) try conn.exec("pragma foreign_keys = on");
         switch (opts.journal_mode) {
             .default => {},
@@ -176,6 +205,7 @@ pub const Db = struct {
             sl.* = .{};
         }
         _ = c.close(self.handle);
+        if (self.handle != null) mem.destroy(mem.c_allocator(), self.lock_wait);
         self.handle = null;
     }
 
@@ -198,17 +228,28 @@ pub const Db = struct {
             else => {},
         }
         const kind = code & 0xff;
-        if (kind == c.BUSY or kind == c.LOCKED) return error.lock_timeout;
+        if (kind == c.BUSY or kind == c.LOCKED) {
+            const canceled = self.lock_wait.canceled;
+            self.lock_wait.canceled = false;
+            return if (canceled) error.canceled else error.lock_timeout;
+        }
         if (kind == c.INTERRUPT) return self.watch.why ?? other;
         return other;
     }
 
+    // 连接一次给一个协程用：另一个正停在这个连接里等锁时进来，SQLite 不许
+    fn ready(self: *const Db) !void {
+        if (self.lock_wait.waiting) return error.connection_busy;
+    }
+
     /// 执行没有结果的语句（可以是用 ; 分开的几条）
     pub fn exec(self: *Db, sql: [:0]const u8) !void {
+        try self.ready();
         if (c.exec(self.handle, sql.ptr, null, null, null) != c.OK) try self.failed(error.exec_failed);
     }
 
     pub fn prepare(self: *Db, sql: [:0]const u8) !Stmt {
+        try self.ready();
         var st: ?*c.stmt = null;
         if (c.prepare_v2(self.handle, sql.ptr, sql.len as i32, &st, null) != c.OK)
             try self.failed(error.prepare_failed);
@@ -422,6 +463,7 @@ pub const Stmt = struct {
     pub fn run(self: *Stmt, args: $A) !void {
         self.reset();
         try self.bind_all(args);
+        try self.db.ready();
         const rc = c.step(self.handle);
         defer self.reset();
         if (rc != c.DONE and rc != c.ROW) try self.db.failed(error.step_failed);
@@ -429,6 +471,7 @@ pub const Stmt = struct {
 
     /// 下一行；没有了是 false
     pub fn step(self: *Stmt) !bool {
+        try self.db.ready();
         const rc = c.step(self.handle);
         if (rc == c.ROW) return true;
         if (rc == c.DONE) return false;

@@ -1,5 +1,8 @@
 // open 的选项：busy_timeout / 外键 / WAL；用临时文件里的真库（:memory: 没有"别的连接"）
+import std.core.testing;
+import std.core.time.{Instant};
 import std.diag;
+import std.io;
 
 fn scalar_i64(db: *Db, sql: [:0]const u8) !i64 {
     var q = try db.prepare(sql);
@@ -69,4 +72,37 @@ test "被拒绝的语句：违反哪种约束分开报（三个驱动一样）�
         try #expect(e == error.prepare_failed);
         try #expect(diag.error_said(&buf) == "near \"selec\": syntax error");
     }
+}
+
+test "等锁时事件循环照走：拿着写锁的是同一个循环上的另一个协程，它提交了这边接着写；等的时候能取消；别人停在连接里时碰它是错误" {
+    try io.run(|fs| => {
+        const path: [:0]const u8 = "basalt-out/open_test_loop.db";
+        var a = try Db.open(path);
+        defer a.close();
+        try a.exec("drop table if exists t; create table t(x integer)");
+        var b = try Db.open(path);
+        defer b.close();
+        const began = Instant.now();
+        var tx = try begin_tx(&a, .{ .mode = .immediate });
+        defer tx.rollback();
+        try a.exec("insert into t values (1)");
+        var g = io.Group.init(fs, testing.allocator());
+        defer g.deinit();
+        try g.spawn(|| => b.exec("insert into t values (2)"));
+        try fs.sleep(.from_ms(30)); // b 正在等
+        try #expect_error(error.connection_busy, b.exec("select 1"));
+        try tx.commit();
+        try g.join();
+        try #expect((try scalar_i64(&a, "select count(*) from t")) == 2 and began.elapsed().ms() < 3000);
+
+        var again = try begin_tx(&a, .{ .mode = .immediate });
+        defer again.rollback();
+        var late = io.Group.init(fs, testing.allocator());
+        defer late.deinit();
+        try late.spawn(|| => { try #expect_error(error.canceled, b.exec("insert into t values (3)")); });
+        try fs.sleep(.from_ms(30));
+        late.cancel();
+        try late.join();
+        try #expect(began.elapsed().ms() < 4000);
+    });
 }
