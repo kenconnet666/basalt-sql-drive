@@ -196,10 +196,10 @@ pub fn hex_text(a: mem.Allocator, x: []const u8) []const u8 {
     return out;
 }
 
-/// 日期时间写成不带时区的 UTC：2026-03-04 05:06:07（MySQL 的 DATETIME 没有时区，约定存 UTC）
+/// 日期时间写成不带时区的 UTC：2026-03-04 05:06:07，有小数秒的写到微秒（MySQL 的 DATETIME 没有时区，约定存 UTC）
 pub fn plain_utc(a: mem.Allocator, x: time.DateTime) []const u8 {
     const u = x.in_offset(0);
-    return fmt.alloc_print(a, $"{u.year:04}-{u.month:02}-{u.day:02} {u.hour:02}:{u.minute:02}:{u.second:02}");
+    return u.to_text(a, if (u.nanos == 0) "yyyy-MM-dd HH:mm:ss" else "yyyy-MM-dd HH:mm:ss.SSSSSS") catch unreachable;
 }
 
 /// 参数都写成文本（拷进 a；NULL 是 null）：文本协议的驱动（PostgreSQL 的扩展查询、MySQL 的预备语句按文本送）用
