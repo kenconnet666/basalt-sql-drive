@@ -331,6 +331,7 @@ fn kind_of(oid: u32) db.Kind {
         700, 701 => .float,
         1700 => .decimal,
         1082 => .date,
+        1083 => .time,
         1114, 1184 => .datetime, // timestamp、timestamptz
         2950 => .uuid,
         else => .text,
@@ -353,7 +354,7 @@ fn bytea_decode(out: []u8, v: []const u8) ![]const u8 {
         mem.copy(out[0..v.len], v);
         return out[0..v.len];
     }
-    return out[0..hex.decode(out, v[2..]) catch return error.bad_value];
+    return out[0 .. hex.decode(out, v[2..]) catch return error.bad_value];
 }
 
 const bool_text = db.BoolText{ .yes = "t", .no = "f", .hex_bytes = true };

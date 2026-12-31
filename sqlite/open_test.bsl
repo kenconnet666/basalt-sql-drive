@@ -1,6 +1,6 @@
 // open 的选项：busy_timeout / 外键 / WAL；用临时文件里的真库（:memory: 没有"别的连接"）
 import std.core.testing;
-import std.core.time.{DateTime, Instant};
+import std.core.time.{DateTime, Instant, TimeOfDay};
 import std.diag;
 import std.io;
 
@@ -120,4 +120,23 @@ test "时刻写成 UTC：同一刻换个时区写也相等" {
     defer got.finalize();
     try got.bind(1, at);
     try #expect((try got.step()) and (try got.row(DateTime)).to_unix() == at.to_unix());
+}
+
+test "一天里的时刻：存成 09:30:00，比先后、读回来；带小数秒的排在整秒后面" {
+    var db = try Db.open(":memory:", .{});
+    defer db.close();
+    try db.exec("create table t(at text)");
+    var put = try db.prepare("insert into t values (?)");
+    defer put.finalize();
+    const open = TimeOfDay.of(9, 30);
+    for at in [_]TimeOfDay{ open + .from_ms(500), open, .of(8) } {
+        try put.bind(1, at);
+        _ = try put.step();
+        put.reset();
+    }
+    var got = try db.prepare("select at from t where at >= ? order by at");
+    defer got.finalize();
+    try got.bind(1, open);
+    try #expect((try got.step()) and (try got.row(TimeOfDay)) == open);
+    try #expect((try got.step()) and (try got.row(TimeOfDay)) == open + .from_ms(500) and !(try got.step()));
 }

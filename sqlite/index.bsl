@@ -110,6 +110,7 @@ fn bind_values(st: *Stmt, args: []const db.Value) !void {
             .bytes => |x| try st.bind_blob(at, x),
             .boolean => |x| try st.bind(at, x),
             .date => |x| try st.bind(at, x),
+            .time => |x| try st.bind(at, x),
             .datetime => |x| try st.bind(at, x),
             .uuid => |x| try st.bind(at, x),
             .dec => |x| try st.bind(at, x),

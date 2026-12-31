@@ -30,7 +30,7 @@ pub fn decode(Row: type, src: $S) !Row {
 
 /// 结果行是一列一个字段的结构体，还是就一个值：日期、时刻、UUID、自己带 DbType 的类型也是结构体，但在库里是一列
 pub fn is_row(T: type) bool {
-    if (#type_kind(T) != .struct_ or T == time.Date or T == time.DateTime or T == bytes.Uuid) return false;
+    if (#type_kind(T) != .struct_ or T in .{ time.Date, time.TimeOfDay, time.DateTime, bytes.Uuid }) return false;
     return !#has_decl(T, "DbType");
 }
 

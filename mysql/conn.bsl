@@ -105,6 +105,7 @@ fn kind_of(ty: u8, charset: u16) db.Kind {
         4, 5 => .float,
         0, 246 => .decimal,
         10 => .date,
+        11 => .time,
         7, 12 => .datetime,
         15, in [249..254] => if (charset == 63) .bytes else .text,
         else => .text,

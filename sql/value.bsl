@@ -26,6 +26,7 @@ pub const Value = union(enum) {
     text: []const u8,
     bytes: []const u8, // 二进制（ORM 的 @Column(.{ .store = .bytes })）：SQLite 绑 BLOB，PostgreSQL 写成 \x 十六进制（文本协议里不能有 0 字节），MySQL 原样送
     boolean: bool,
+    time: time.TimeOfDay,
     date: time.Date, // 日期、日期时间、UUID：驱动按自己的写法绑（SQLite 是 ISO 文本，PG / MySQL 走文本协议）
     datetime: time.DateTime,
     uuid: bytes.Uuid,
@@ -46,6 +47,7 @@ pub const Value = union(enum) {
                 for b in x { try w.print($"{b:02x}"); }
             },
             .boolean => |x| return w.write(if (x) "true" else "false"),
+            .time => |x| return w.print($"{x}"),
             .date => |x| return w.print($"{x}"),
             .datetime => |x| return w.print($"{x}"),
             .uuid => |x| return w.print($"{x}"),
@@ -78,7 +80,7 @@ pub const Value = union(enum) {
 };
 
 /// 结果里的一列是哪一类（驱动照数据库给的类型认）：不知道形状的结果读成 Value 用
-pub const Kind = enum { text, int, float, decimal, boolean, bytes, date, datetime, uuid };
+pub const Kind = enum { text, int, float, decimal, boolean, bytes, date, time, datetime, uuid };
 
 /// 文本协议的一个值照它那一列的类型读成 Value；读不进去的（范围外的日期、NaN 的 numeric）原样当文字
 pub fn value_in(kind: Kind, cell: ?[]const u8) Value {
@@ -91,6 +93,7 @@ pub fn value_in(kind: Kind, cell: ?[]const u8) Value {
         .decimal => if (parse_text(d128, s)) |x| .{ .dec = x } else |_| .{ .text = s },
         .boolean => if (parse_text(bool, s)) |x| .{ .boolean = x } else |_| .{ .text = s },
         .date => if (parse_text(time.Date, s)) |x| .{ .date = x } else |_| .{ .text = s },
+        .time => if (parse_text(time.TimeOfDay, s)) |x| .{ .time = x } else |_| .{ .text = s }, // MySQL 的 TIME 能超过一天
         .datetime => if (parse_text(time.DateTime, s)) |x| .{ .datetime = x } else |_| .{ .text = s },
         .uuid => if (parse_text(bytes.Uuid, s)) |x| .{ .uuid = x } else |_| .{ .text = s },
     };
@@ -169,6 +172,7 @@ pub fn value_of(v: $T) Value {
     if (k == .enum_) return .{ .text = #tag_name(v) }; // 枚举存成成员的名字（文本）：读得懂，成员换了次序也不乱
     if (comptime is_decimal(T)) return .{ .dec = v as d128 };
     if (T == time.Date) return .{ .date = v };
+    if (T == time.TimeOfDay) return .{ .time = v };
     if (T == time.DateTime) return .{ .datetime = v };
     if (T == bytes.Uuid) return .{ .uuid = v };
     if (k == .slice and T != []const u8 and T != []u8) { // 别的元素的切片：一串值（x in ids）
@@ -216,6 +220,7 @@ pub fn texts(a: mem.Allocator, args: []const Value, b: BoolText) []const ?[]cons
             .bytes => |x| if (b.hex_bytes) hex_text(a, x) else mem.dupe(a, u8, x),
             .boolean => |x| mem.dupe(a, u8, if (x) b.yes else b.no),
             .date => |x| fmt.alloc_print(a, $"{x}"),
+            .time => |x| fmt.alloc_print(a, $"{x}"),
             .datetime => |x| if (b.plain_datetime) plain_utc(a, x) else fmt.alloc_print(a, $"{x}"),
             .uuid => |x| fmt.alloc_print(a, $"{x}"),
             .dec => |x| fmt.alloc_print(a, $"{x}"),
