@@ -2,6 +2,7 @@ import std.core.testing;
 import std.core.mem;
 import std.core.atomic.{Atomic};
 import std.thread;
+import std.io;
 
 // 假连接：记下造了几个、关了几个（计数器每个测试自己一份：测试是并行跑的）
 const Counts = struct { made: u32 = 0, closed: u32 = 0 };
@@ -132,4 +133,44 @@ fn contend(counts: *Counts) !void {
     try #expect(s.done.load(.seq_cst) == 160);
     try #expect(s.peak.load(.seq_cst) <= 2);
     try #expect(pool.size() <= 2);
+}
+
+test "连接池在事件循环里：借不到的让出协程、先来先得，拿着的还得了；能限时、能取消，坏的让出来的名额也给等着的" {
+    var counts = Counts{};
+    var pool = Pool(Fake, *Counts).init(testing.allocator(), 2, &counts, connect);
+    defer pool.deinit();
+    try io.run(|fs| => {
+        const a = testing.allocator();
+        var order: [12]u32 = undefined;
+        var n: Atomic(u32) = .init(0);
+        var g = io.Group.init(fs, a);
+        defer g.deinit();
+        const p = &pool;
+        const at = &n;
+        const out = &order;
+        for i in [0 .. (12 as u32)) {
+            try g.spawn(|turn: u32| => {
+                var h = try p.acquire();
+                out[at.fetch_add(1, .relaxed)] = turn;
+                try fs.sleep(.from_ms(1));
+                if (turn == 3) h.discard() else h.release();
+            }, .{i});
+        }
+        try g.join();
+        for x, i in order, [0..) { try #expect(x == i); }
+        try #expect(counts.made == 3 and counts.closed == 1 and pool.size() == 2);
+
+        var h1 = try pool.acquire();
+        var h2 = try pool.acquire();
+        try #expect_error(error.timed_out, pool.acquire_within(.from_ms(5)));
+        var late = io.Group.init(fs, a);
+        defer late.deinit();
+        try late.spawn(|| => { try #expect_error(error.canceled, p.acquire()); });
+        try fs.sleep(.from_ms(2));
+        late.cancel();
+        try late.join();
+        h1.release();
+        h2.release();
+        try #expect(pool.size() == 2 and pool.idle.items.len == 2);
+    });
 }
