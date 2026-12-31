@@ -92,8 +92,7 @@ pub const Scram = struct {
         const combined_len = self.out.items.len;
         var salted: [32]u8 = undefined;
         Pbkdf2(Sha256).derive(&salted, password, self.salt[0..self.salt_len], self.iterations);
-        var client_key: [32]u8 = undefined;
-        Hmac(Sha256).create(&client_key, "Client Key", &salted);
+        const client_key = Hmac(Sha256).mac(&salted, "Client Key");
         const stored_key = Sha256.hash(&client_key);
         // AuthMessage = client-first-bare "," server-first "," client-final-without-proof
         var auth = List(u8).init(self.a);
@@ -103,13 +102,11 @@ pub const Scram = struct {
         auth.append_slice(self.server_first_msg.items);
         auth.append_slice(",c=biws,r=");
         auth.append_slice(self.out.items[0..combined_len]);
-        var sig: [32]u8 = undefined;
-        Hmac(Sha256).create(&sig, auth.items, &stored_key);
+        const sig = Hmac(Sha256).mac(&stored_key, auth.items);
         var proof: [32]u8 = undefined;
         for i in [0..32) { proof[i] = client_key[i] ^ sig[i]; }
-        var server_key: [32]u8 = undefined;
-        Hmac(Sha256).create(&server_key, "Server Key", &salted);
-        Hmac(Sha256).create(&self.server_signature, auth.items, &server_key);
+        const server_key = Hmac(Sha256).mac(&salted, "Server Key");
+        self.server_signature = Hmac(Sha256).mac(&server_key, auth.items);
         var b64: [64]u8 = undefined;
         const p = base64.encode(&b64, &proof);
         // 结果拼在 out 里
