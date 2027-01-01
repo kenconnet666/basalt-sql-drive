@@ -543,11 +543,11 @@ pub const Stmt = struct {
             if (kind != c.FLOAT and kind != c.INTEGER) return error.type_mismatch;
             return c.column_double(self.handle, i) as T;
         } else if (comptime db.is_decimal(T)) {
-            // 十进制：存的是文本（精确）；整数也认；REAL（别的程序写的、算出来的）按它的最短写法转，可能已经不精确
+            // 十进制：存的是文本（精确）；整数也认；REAL（别的程序写的、SUM 这些算出来的）只有前十五位靠得住，照那么多位转
             if (kind == c.INTEGER) return c.column_int64(self.handle, i) as T;
             if (kind == c.FLOAT) {
                 var buf: [64]u8 = undefined;
-                const s = fmt.buf_print(&buf, $"{c.column_double(self.handle, i)}") catch return error.bad_value;
+                const s = fmt.buf_print(&buf, $"{fifteen(c.column_double(self.handle, i))}") catch return error.bad_value;
                 return decimal.parse(T, s) ?? return error.bad_value;
             }
             if (kind != c.TEXT) return error.type_mismatch;
@@ -576,6 +576,13 @@ pub const Stmt = struct {
 };
 
 // v（SQLite 的 INTEGER 都是 i64）放得进整数类型 T 吗
+// 双精度保得住的十五位有效数字：几千笔金额加出来的 67330.37999999999 是 67330.38（SQLite 自己显示、Excel 也是十五位）
+fn fifteen(x: f64) f64 {
+    var buf: [32]u8 = undefined;
+    const s = fmt.buf_print(&buf, $"{x:.14e}") catch return x;
+    return fmt.parse_float(f64, s) catch x;
+}
+
 fn fits(T: type, v: i64) bool {
     if (#is_signed(T)) {
         if (#bits(T) >= 64) return true;

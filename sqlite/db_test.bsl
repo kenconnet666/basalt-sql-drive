@@ -173,3 +173,21 @@ test "列要到运行时才知道的语句：列名、是什么给什么" {
     try #expect(try rows.next());
     try #expect((try rows.column(contract.Value, 1)) is .null_ and (try rows.column(contract.Value, 3)).text == "");
 }
+
+test "十进制：存的是文本、一位不差；几千笔加出来的是双精度，照靠得住的十五位给，没有尾巴" {
+    var db = try Db.open(":memory:");
+    defer db.close();
+    try db.exec("create table t(id integer primary key, price text)");
+    var tx = try db.prepare("insert into t(price) values (?)");
+    defer tx.finalize();
+    var exact: d64 = 0;
+    for i in [0 as i32 .. 3000) {
+        const price = ((i * 7919) % 20000 + 1) as d64 / 100;
+        exact += price;
+        try tx.run(.{price});
+    }
+    var q = try db.prepare("select sum(price), sum(price) * 3, 0.1 + 0.2, max(price), 1e21 from t");
+    defer q.finalize();
+    const r = (try q.next(.{ d64, d64, d64, d64, d128 })).!;
+    try #expect(r.0 == exact and r.1 == exact * 3 and r.2 == 0.3 and r.4 == 1e21);
+}
