@@ -62,6 +62,7 @@ pub fn all(a: mem.Allocator, conn: *$C, text: []const u8, args: []const Value, R
     var rows = try conn.cursor(text, args);
     defer rows.deinit();
     var out = List(Row).init(a);
+    errdefer out.deinit();
     while (try rows.next()) {
         out.push(try decode_owned(a, Row, &rows));
     }
